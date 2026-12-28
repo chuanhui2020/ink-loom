@@ -127,3 +127,7 @@ docs/        项目计划
 | `npm run deploy` | 构建并部署 |
 
 `db:generate` 生成的迁移要先看一遍再用。D1 不能临时关闭外键，重建被引用的表会连带删掉子表里的数据，可以参考 `0002_shared_models.sql` 的写法。
+
+## 许可证
+
+[MIT](LICENSE)
