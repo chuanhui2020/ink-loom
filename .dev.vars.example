@@ -1,0 +1,5 @@
+# 复制成 .dev.vars。两个密钥都用 `openssl rand -base64 32` 生成
+BETTER_AUTH_SECRET=
+MASTER_KEY=
+USE_JURISDICTION=false
+ALLOW_HTTP_PROVIDERS=true

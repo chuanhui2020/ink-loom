@@ -1,0 +1,33 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "ink-loom",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  // 模型接口挂在同一个主域名下时，也从公网入口访问，不绕过那边的 Access 和防火墙直连源站
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  // 正式地址。DNS 记录和证书由 Cloudflare 自动管理
+  "routes": [{ "pattern": "inkloom.ch-tools.org", "custom_domain": true }],
+  // 旧地址继续能用。配了 routes 之后不写这行，它可能会被关掉
+  "workers_dev": true,
+  "upload_source_maps": true,
+  "observability": { "enabled": true },
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "binding": "ASSETS",
+    // 没列在这里的路径直接返回静态文件，不进 Worker。作者端也要先进来，好把 http 转成 https
+    "run_worker_first": ["/", "/api/*", "/n", "/n/*", "/studio", "/studio/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "ink-loom", "database_id": "a8b1df7c-5586-4024-91c2-c27d092095e3", "migrations_dir": "migrations" }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "JOBS", "class_name": "GenerationJob" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GenerationJob"] }],
+  "vars": {
+    // 本地的 workerd 不支持辖区，在 .dev.vars 里关掉
+    "USE_JURISDICTION": "true",
+    // 只在本地测试时允许 http 的模型地址
+    "ALLOW_HTTP_PROVIDERS": "false"
+  }
+}
