@@ -1,10 +1,10 @@
-import { and, count, desc, eq, gte, isNotNull, isNull, max, or, sql, sum } from "drizzle-orm";
+import { and, count, desc, eq, gte, inArray, isNotNull, isNull, lt, max, or, sql, sum } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
-import type { AdminAuthor, AdminNovel, Invite } from "../../shared/types";
+import { type AdminAuthor, type AdminFailures, type AdminNovel, FAILURE_KINDS, type Invite } from "../../shared/types";
 import { createAuth, requireAdmin } from "../auth";
 import { ApiError, type AppContext, type AppEnv, type Db, getDb, newId, notFound, readBody, utcDate } from "../lib";
-import { chapters, generationJobs, invites, novels, session, usageDaily, user } from "../schema";
+import { chapters, failures, generationJobs, invites, novels, session, usageDaily, user } from "../schema";
 import { jobStub } from "./models";
 import { providerRoutes } from "./providers";
 
@@ -24,6 +24,14 @@ async function stopJobs(c: AppContext, db: Db, authorId: string) {
     .where(and(eq(generationJobs.authorId, authorId), eq(generationJobs.status, "running")));
   await Promise.allSettled(running.map((j) => jobStub(c.env, j.model.region, j.id).cancel()));
 }
+
+const FAILURES_PAGE = 50;
+const FailureQuery = z.object({
+  kind: z.enum(FAILURE_KINDS).optional().catch(undefined),
+  /** 只看最后没有写成的 */
+  lost: z.literal("1").optional().catch(undefined),
+  before: z.string().regex(/^\d+\.[\w-]+$/).optional().catch(undefined),
+});
 
 const inviteColumns = { code: invites.code, note: invites.note, role: invites.role, createdAt: invites.createdAt, usedAt: invites.usedAt, usedBy: invites.usedBy };
 
@@ -122,6 +130,35 @@ export const adminRoutes = new Hono<AppEnv>()
     const res = await getDb(c.env).update(novels).set({ blockedAt: blocked ? Date.now() : null }).where(eq(novels.id, c.req.param("id")));
     if (res.meta.changes === 0) throw notFound("这部作品");
     return c.body(null, 204);
+  })
+  .get("/failures", async (c) => {
+    const { kind, lost, before } = FailureQuery.parse(c.req.query());
+    const db = getDb(c.env);
+    const isLost = inArray(failures.outcome, ["failed", "partial"]);
+    const [at, id] = before ? [Number(before.split(".")[0]), before.slice(before.indexOf(".") + 1)] : [0, ""];
+    const [found, [recent]] = await db.batch([
+      db
+        .select({
+          id: failures.id, createdAt: failures.createdAt, source: failures.source, kind: failures.kind, message: failures.message, detail: failures.detail,
+          httpStatus: failures.httpStatus, requestId: failures.requestId, outcome: failures.outcome, jobId: failures.jobId, action: failures.action,
+          authorName: user.name, providerName: failures.providerName, modelLabel: failures.modelLabel,
+        })
+        .from(failures)
+        .leftJoin(user, eq(user.id, failures.authorId))
+        .where(and(
+          kind && eq(failures.kind, kind), lost && isLost,
+          before ? or(lt(failures.createdAt, at), and(eq(failures.createdAt, at), lt(failures.id, id))) : undefined,
+        ))
+        .orderBy(desc(failures.createdAt), desc(failures.id))
+        .limit(FAILURES_PAGE + 1),
+      db
+        .select({ total: count(), lost: sql<number>`coalesce(sum(${isLost}), 0)` })
+        .from(failures)
+        .where(gte(failures.createdAt, Date.now() - 24 * 60 * 60 * 1000)),
+    ]);
+    const rows = found.slice(0, FAILURES_PAGE);
+    const last = rows[rows.length - 1];
+    return c.json({ rows, next: found.length > FAILURES_PAGE && last ? `${last.createdAt}.${last.id}` : null, recent: recent! } satisfies AdminFailures);
   })
   .get("/invites", async (c) => {
     const rows: Invite[] = await getDb(c.env).select(inviteColumns).from(invites).orderBy(desc(invites.createdAt)).limit(300);

@@ -30,6 +30,7 @@ export function Shell({ children }: { children: ReactNode }) {
               <>
                 <NavLink to="/studio/admin" end>作者</NavLink>
                 <NavLink to="/studio/admin/models">模型</NavLink>
+                <NavLink to="/studio/admin/failures">失败记录</NavLink>
                 <NavLink to="/studio/admin/invites">邀请码</NavLink>
               </>
             ) : (

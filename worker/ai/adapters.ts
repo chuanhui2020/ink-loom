@@ -8,50 +8,82 @@ import type { ModelEvent, ModelRequest, ModelSnapshot } from "./types";
  * 每个协议一个函数，对上只输出四种事件。
  * 只发送这个模型接受的参数；重试由任务运行器统一做，所以 SDK 自带的重试关掉。
  */
-export function streamModel(model: ModelSnapshot, apiKey: string, request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
-  return model.protocol === "anthropic" ? streamAnthropic(model, apiKey, request, signal) : streamOpenAI(model, apiKey, request, signal);
+export function streamModel(model: ModelSnapshot, apiKey: string, request: ModelRequest, signal: AbortSignal, reply = noReply()): AsyncGenerator<ModelEvent> {
+  return model.protocol === "anthropic" ? streamAnthropic(model, apiKey, request, signal, reply) : streamOpenAI(model, apiKey, request, signal, reply);
+}
+
+/** 对方这一次实际回了什么。SDK 会把报错改写得面目全非，失败记录要的是原文 */
+export type Reply = { status: number | null; requestId: string | null; body: string };
+export const noReply = (): Reply => ({ status: null, requestId: null, body: "" });
+
+const REQUEST_IDS = ["x-request-id", "request-id", "x-oneapi-request-id", "cf-ray"];
+/** 发请求，把状态码、请求编号记进 reply，再交给 read 处理内容 */
+const watch = (reply: Reply, read: (res: Response, reply: Reply) => Promise<Response>) => async (url: RequestInfo | URL, init?: RequestInit) => {
+  const res = await fetch(url, init);
+  reply.status = res.status;
+  reply.requestId = REQUEST_IDS.map((name) => res.headers.get(name)).find(Boolean) ?? null;
+  return read(res, reply);
+};
+const isPage = (res: Response) => (res.headers.get("content-type") ?? "").includes("text/html");
+/** 网页只留看得见的文字，比如“502 Bad Gateway” */
+const pageText = (html: string) => html.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+async function keepBody(res: Response, reply: Reply): Promise<Response> {
+  if (res.ok) return res;
+  const text = await res.text();
+  reply.body = isPage(res) ? pageText(text) : text;
+  return new Response(text, res);
 }
 
 const CALL_TIMEOUT = 10 * 60 * 1000;
 
-const anthropicClient = (model: Pick<ModelSnapshot, "baseUrl">, apiKey: string) =>
-  new Anthropic({ apiKey, authToken: null, baseURL: model.baseUrl, maxRetries: 0, timeout: CALL_TIMEOUT });
-const openaiClient = (model: Pick<ModelSnapshot, "baseUrl">, apiKey: string) =>
-  new OpenAI({ apiKey, baseURL: model.baseUrl, maxRetries: 0, timeout: CALL_TIMEOUT, fetch: async (url, init) => readable(await fetch(url, init)) });
+const anthropicClient = (model: Pick<ModelSnapshot, "baseUrl">, apiKey: string, reply: Reply) =>
+  new Anthropic({ apiKey, authToken: null, baseURL: model.baseUrl, maxRetries: 0, timeout: CALL_TIMEOUT, fetch: watch(reply, keepBody) });
+const openaiClient = (model: Pick<ModelSnapshot, "baseUrl">, apiKey: string, reply: Reply) =>
+  new OpenAI({ apiKey, baseURL: model.baseUrl, maxRetries: 0, timeout: CALL_TIMEOUT, fetch: watch(reply, readable) });
 
 /**
  * SDK 只认 { error: { message } } 这种报错。sub2api 之类的中转站会直接回 { code, message }，
- * 地址填错时还会回一个网页，都整理成 SDK 能读出原因的样子。
+ * 地址填错时还会回一个网页，也有状态码写着 200、内容却是报错的，都整理成 SDK 能读出原因的样子。
  */
-export async function readable(res: Response): Promise<Response> {
-  const type = res.headers.get("content-type") ?? "";
+export async function readable(res: Response, reply = noReply()): Promise<Response> {
   const failed = (status: number, error: Record<string, unknown>) => {
     const headers = new Headers({ "content-type": "application/json" });
     const wait = res.headers.get("retry-after");
     if (wait) headers.set("retry-after", wait);
     return new Response(JSON.stringify({ error }), { status, headers });
   };
-  if (type.includes("text/html")) {
-    await res.body?.cancel();
+  if (isPage(res)) {
+    reply.body = pageText(await res.text());
     return failed(res.ok ? 404 : res.status, { message: `对方返回了一个网页（HTTP ${res.status}）`, code: "html_page" });
   }
-  if (res.ok || !type.includes("json")) return res;
-  const text = await res.text();
+  const isJson = (res.headers.get("content-type") ?? "").includes("json");
+  if (res.ok && !isJson) return res;
+  const text = await res.clone().text();
+  let body: { error?: unknown; message?: unknown; code?: unknown } | null = null;
   try {
-    const body = JSON.parse(text) as { error?: unknown; message?: unknown; code?: unknown } | null;
-    if (body && !body.error && typeof body.message === "string") return failed(res.status, { message: body.message, code: body.code });
+    if (isJson) body = JSON.parse(text);
   } catch {
     // 不是合法的 JSON，原样交给 SDK
   }
-  return new Response(text, res);
+  const plain = body && !body.error && typeof body.message === "string" ? { message: body.message, code: body.code } : null;
+  if (res.ok) {
+    const error: Record<string, unknown> | null = body?.error ? (typeof body.error === "object" ? (body.error as Record<string, unknown>) : { message: String(body.error) }) : plain;
+    if (!error) return res;
+    reply.body = text;
+    const code = Number(error.status ?? error.code);
+    return failed(code >= 400 && code < 600 ? code : 502, error);
+  }
+  reply.body = text;
+  return plain ? failed(res.status, plain) : res;
 }
 
-async function* streamAnthropic(model: ModelSnapshot, apiKey: string, request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
+async function* streamAnthropic(model: ModelSnapshot, apiKey: string, request: ModelRequest, signal: AbortSignal, reply: Reply): AsyncGenerator<ModelEvent> {
   const { caps, params } = model;
   const off = caps.thinking === "optional" && params.thinking === false;
   // 关闭思考时最高只能用到 high
   const effort = off && (params.effort === "xhigh" || params.effort === "max") ? "high" : params.effort;
-  const stream = await anthropicClient(model, apiKey).messages.create(
+  const stream = await anthropicClient(model, apiKey, reply).messages.create(
     {
       model: model.modelName,
       max_tokens: request.maxOutput,
@@ -137,7 +169,7 @@ export function openaiParams(model: ModelSnapshot, maxOutput: number): Record<st
   return out;
 }
 
-async function* streamOpenAI(model: ModelSnapshot, apiKey: string, request: ModelRequest, signal: AbortSignal): AsyncGenerator<ModelEvent> {
+async function* streamOpenAI(model: ModelSnapshot, apiKey: string, request: ModelRequest, signal: AbortSignal, reply: Reply): AsyncGenerator<ModelEvent> {
   const body = {
     model: model.modelName,
     messages: [{ role: "system" as const, content: request.system.join("\n\n") }, ...request.messages],
@@ -145,7 +177,7 @@ async function* streamOpenAI(model: ModelSnapshot, apiKey: string, request: Mode
     stream_options: { include_usage: true },
     ...openaiParams(model, request.maxOutput),
   };
-  const stream = await openaiClient(model, apiKey).chat.completions.create(body as OpenAI.ChatCompletionCreateParamsStreaming, { signal });
+  const stream = await openaiClient(model, apiKey, reply).chat.completions.create(body as OpenAI.ChatCompletionCreateParamsStreaming, { signal });
 
   let ended = false;
   let refusal = "";
@@ -177,10 +209,10 @@ async function* streamOpenAI(model: ModelSnapshot, apiKey: string, request: Mode
 export type DiscoveredModel = { modelName: string; label: string; contextWindow?: number; maxOutput?: number; input?: number; output?: number };
 
 /** 向供应商要模型列表。能拿到多少参数取决于各家返回什么 */
-export async function listModels(model: Pick<ModelSnapshot, "protocol" | "baseUrl">, apiKey: string): Promise<DiscoveredModel[]> {
+export async function listModels(model: Pick<ModelSnapshot, "protocol" | "baseUrl">, apiKey: string, reply = noReply()): Promise<DiscoveredModel[]> {
   const found: DiscoveredModel[] = [];
   if (model.protocol === "anthropic") {
-    for await (const m of anthropicClient(model, apiKey).models.list({ limit: 100 })) {
+    for await (const m of anthropicClient(model, apiKey, reply).models.list({ limit: 100 })) {
       found.push({ modelName: m.id, label: m.display_name, contextWindow: m.max_input_tokens ?? undefined, maxOutput: m.max_tokens ?? undefined });
       if (found.length >= 500) break;
     }
@@ -189,7 +221,7 @@ export async function listModels(model: Pick<ModelSnapshot, "protocol" | "baseUr
   type Extended = OpenAI.Model & {
     name?: string; context_length?: number; top_provider?: { max_completion_tokens?: number | null }; pricing?: { prompt?: string; completion?: string };
   };
-  for await (const item of openaiClient(model, apiKey).models.list()) {
+  for await (const item of openaiClient(model, apiKey, reply).models.list()) {
     const m = item as Extended;
     // OpenRouter 按单个 token 报价；-1 表示动态路由，没有固定价
     const perMillion = (value?: string) => (value !== undefined && Number(value) >= 0 ? Number((Number(value) * 1_000_000).toFixed(4)) : undefined);

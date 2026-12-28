@@ -1,7 +1,7 @@
 import { sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type {
-  Action, ActionDefault, BibleKind, ChapterBrief, Disposition, JobAnchor, JobStatus, ModelCaps, ModelParams,
+  Action, ActionDefault, BibleKind, ChapterBrief, Disposition, FailureKind, FailureOutcome, FailureSource, JobAnchor, JobStatus, ModelCaps, ModelParams,
   ModelPrice, NovelSettings, Protocol, Region, Role, SnapshotReason, AuthorSettings, Usage,
 } from "../shared/types";
 import type { ContextManifest, ModelSnapshot } from "./ai/types";
@@ -263,6 +263,29 @@ export const generationJobs = sqliteTable(
     index("jobs_chapter").on(t.chapterId, t.disposition),
     index("jobs_author_status").on(t.authorId, t.status),
   ],
+);
+
+/** 每次失败的模型调用，给管理员查。自己带着模型和供应商的名字，那边删了改了也看得懂 */
+export const failures = sqliteTable(
+  "failures",
+  {
+    id: text("id").primaryKey(),
+    createdAt: integer("created_at").notNull(),
+    source: text("source").$type<FailureSource>().notNull(),
+    kind: text("kind").$type<FailureKind>().notNull(),
+    message: text("message").notNull(),
+    detail: text("detail").notNull().default(""),
+    httpStatus: integer("http_status"),
+    requestId: text("request_id"),
+    outcome: text("outcome").$type<FailureOutcome>().notNull(),
+    authorId: text("author_id").references(() => user.id, { onDelete: "set null" }),
+    /** 不设外键：作品删了，失败记录还在 */
+    jobId: text("job_id"),
+    action: text("action").$type<Action>(),
+    providerName: text("provider_name").notNull(),
+    modelLabel: text("model_label"),
+  },
+  (t) => [index("failures_time").on(t.createdAt)],
 );
 
 export const usageDaily = sqliteTable(

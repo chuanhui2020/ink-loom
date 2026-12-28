@@ -291,6 +291,42 @@ export const DEFAULT_AUTHOR_SETTINGS: AuthorSettings = {
   templates: {},
 };
 
+// ---------- 失败记录 ----------
+
+export const FAILURE_KINDS = ["auth", "region", "quota", "not_found", "bad_request", "refused", "transient", "timeout", "interrupted"] as const;
+export type FailureKind = (typeof FAILURE_KINDS)[number];
+/** job 是作者的生成任务，test 是管理员点的测试，discover 是拉取模型列表 */
+export type FailureSource = "job" | "test" | "discover";
+/** recovered 是自动重试后写成了，partial 是断在半路但保留了写出的部分，cancelled 是作者没等重试就停了 */
+export type FailureOutcome = "recovered" | "partial" | "failed" | "cancelled";
+/** 管理员看到的一条失败。不带作品和章节的名字，没发布的内容管理员不该看到 */
+export type AdminFailure = {
+  id: string;
+  createdAt: number;
+  source: FailureSource;
+  kind: FailureKind;
+  message: string;
+  /** 对方返回的原文，Key 已经抹掉 */
+  detail: string;
+  httpStatus: number | null;
+  /** 对方给的请求编号，到对方后台能按它查 */
+  requestId: string | null;
+  outcome: FailureOutcome;
+  jobId: string | null;
+  action: Action | null;
+  /** 空表示账号已删除，或者不是作者发起的 */
+  authorName: string | null;
+  providerName: string;
+  modelLabel: string | null;
+};
+export type AdminFailures = {
+  rows: AdminFailure[];
+  /** 接着往前翻用的位置，空表示没有更早的了 */
+  next: string | null;
+  /** 最近 24 小时：一共几次，其中几次没有写成 */
+  recent: { total: number; lost: number };
+};
+
 /** 每位作者的用量上限，由管理员统一定，因为费用记在管理员的 Key 上 */
 export type Limits = { dailyCostLimitMicros: number; maxConcurrentJobs: number };
 export const DEFAULT_LIMITS: Limits = { dailyCostLimitMicros: 5_000_000, maxConcurrentJobs: 3 };

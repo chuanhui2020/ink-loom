@@ -3,9 +3,9 @@ import { fillTemplate } from "../../shared/templates";
 import { costMicros, estimateTokens } from "../../shared/tokens";
 import { DEFAULT_AUTHOR_SETTINGS, DEFAULT_SETTINGS, EMPTY_BRIEF, type BibleEntry } from "../../shared/types";
 import { PROVIDER_PRESETS, relayBaseUrl } from "../../shared/presets";
-import { openaiParams, readable } from "../../worker/ai/adapters";
+import { noReply, openaiParams, readable } from "../../worker/ai/adapters";
 import { assemble, type ContextSource, tail } from "../../worker/ai/context";
-import { classifyError } from "../../worker/ai/errors";
+import { classifyError, scrub } from "../../worker/ai/errors";
 import type { ModelSnapshot } from "../../worker/ai/types";
 import { trimToSeam } from "../../worker/jobs/text";
 
@@ -153,6 +153,16 @@ describe("接入 sub2api", () => {
     expect([await kind(200), await kind(403), await kind(502)]).toEqual(["not_found", "auth", "transient"]);
     const good = Response.json({ ok: true });
     expect(await readable(good)).toBe(good);
+    // 状态码 200，内容却是报错
+    expect((await readable(Response.json({ error: { message: "no", code: 429 } }))).status).toBe(429);
+    expect((await readable(Response.json({ code: "X", message: "why" }))).status).toBe(502);
+  });
+  test("失败记录留下原文，抹掉 Key", async () => {
+    const reply = noReply();
+    await readable(new Response("<html><style>p{}</style><title>502</title><p>Bad  Gateway</p></html>", { status: 502, headers: { "content-type": "text/html" } }), reply);
+    expect(reply.body).toBe("502 Bad Gateway");
+    expect(scrub("key abcd-secret-9876 bad", "abcd-secret-9876")).toBe("key …9876 bad");
+    expect(scrub('{"m":"Incorrect API key provided: sk-proj-ab*****wxyz.","h":"Bearer xyz"}', "another-key")).toBe('{"m":"Incorrect API key provided: sk-…","h":"Bearer …');
   });
 });
 

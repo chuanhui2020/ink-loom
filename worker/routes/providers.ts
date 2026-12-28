@@ -110,7 +110,7 @@ export const providerRoutes = new Hono<AppEnv>()
   .get("/providers/:id/discover", async (c) => {
     const provider = await findProvider(getDb(c.env), c.req.param("id"));
     const apiKey = await openKey(c.env, provider.id, provider.keyCipher);
-    const res = await jobStub(c.env, provider.region, `probe:${provider.id}`).discover({ protocol: provider.protocol, baseUrl: provider.baseUrl }, apiKey);
+    const res = await jobStub(c.env, provider.region, `probe:${provider.id}`).discover({ protocol: provider.protocol, baseUrl: provider.baseUrl, providerName: provider.name }, apiKey);
     if (!res.ok) throw new ApiError(502, "provider_error", res.message);
     return c.json(res.models);
   })

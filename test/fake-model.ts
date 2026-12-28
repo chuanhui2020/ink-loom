@@ -20,7 +20,7 @@ function prose(chars: number, from = 0): string {
   return out.join("\n\n");
 }
 
-type Script = { text: string; reason: "stop" | "length" | "refusal"; cut?: boolean; delay?: number; think?: number; status?: number; message?: string };
+type Script = { text: string; reason: "stop" | "length" | "refusal"; cut?: boolean; late?: string; delay?: number; think?: number; status?: number; message?: string };
 
 function script(model: string, call: number, prompt: string, last: string): Script {
   const target = Number((/全章约 (\d+) 字/.exec(last) ?? /约 (\d+) 字/.exec(last))?.[1] ?? 200);
@@ -39,6 +39,7 @@ function script(model: string, call: number, prompt: string, last: string): Scri
     case "fake-refuse": return { text: "", reason: "refusal" };
     case "fake-flaky": return call === 1 ? ok("", { status: 503, message: "temporarily unavailable" }) : ok(prose(target));
     case "fake-cut": return ok(prose(target), { cut: true });
+    case "fake-late-error": return ok(prose(target), { cut: true, late: "upstream stream error" });
     case "fake-auth": return ok("", { status: 401, message: "invalid api key" });
     case "fake-region": return ok("", { status: 403, message: "Country, region, or territory not supported" });
     case "fake-hang": return ok(prose(1500), { delay: 200 });
@@ -59,6 +60,7 @@ export async function fakeModel(request: Request): Promise<Response> {
   if (url.pathname.startsWith("/relay")) {
     if (url.pathname !== "/relay/v1/chat/completions") return new Response("<!doctype html><title>Console</title>", { headers: { "content-type": "text/html" } });
     if (key.startsWith("sk-bad")) return json({ code: "INVALID_API_KEY", message: "Invalid API key" }, 401);
+    if (key.startsWith("sk-echo")) return new Response(JSON.stringify({ code: "API_KEY_DISABLED", message: `API key ${key} is disabled` }), { status: 401, headers: { "content-type": "application/json", "x-request-id": "req-relay-1" } });
     if (key.startsWith("sk-poor")) return json({ code: "INSUFFICIENT_BALANCE", message: "Insufficient account balance" }, 403);
   }
   if (url.pathname.endsWith("/models")) {
@@ -74,6 +76,9 @@ export async function fakeModel(request: Request): Promise<Response> {
   const messages = body.messages as { role: string; content: string }[];
   const plan = script(body.model, call, messages.map((m) => m.content).join(""), messages[messages.length - 1]!.content);
   if (plan.status) return json({ type: "error", error: { type: "error", message: plan.message } }, plan.status);
+
+  // 有的中转站状态码写着 200，内容却是报错
+  if (body.model === "fake-json-error") return json({ error: { code: 400, message: "model is not available in this group" } });
 
   const usage = { input: messages.reduce((n, m) => n + m.content.length, 0), output: plan.text.length };
   const enc = new TextEncoder();
@@ -105,6 +110,7 @@ export async function fakeModel(request: Request): Promise<Response> {
           if (plan.delay) await sleep(plan.delay);
         }
         if (stopped) return;
+        if (plan.late) send({ type: "error", error: { type: "upstream_error", message: plan.late } });
         if (plan.cut) return controller.close();
         if (protocol === "anthropic") {
           send({ type: "content_block_stop", index: 1 });

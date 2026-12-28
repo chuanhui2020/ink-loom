@@ -3,11 +3,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { cleanModelProse, countProse } from "../../shared/prose";
 import { addUsage, costMicros, estimateTokens, ZERO_USAGE } from "../../shared/tokens";
 import type { Action, JobEvent, JobPhase, JobStatus, ProbeOrigin, ProbeResult, Usage } from "../../shared/types";
-import { type DiscoveredModel, listModels, streamModel } from "../ai/adapters";
+import { type DiscoveredModel, listModels, noReply, streamModel } from "../ai/adapters";
 import { classifyError, ModelError } from "../ai/errors";
 import { openKey } from "../ai/secrets";
 import type { ChatMessage, ModelRequest, ModelSnapshot } from "../ai/types";
-import { getDb, utcDate } from "../lib";
+import { describeFailure, dropOldFailures, type FailureText, insertFailure, recordFailure } from "../failures";
+import { getDb, newId, utcDate } from "../lib";
 import { aiProviders, chapters, generationJobs, usageDaily, volumes } from "../schema";
 import { DONE_MARK, joinText, trimToSeam } from "./text";
 
@@ -92,6 +93,8 @@ export class GenerationJob extends DurableObject<Env> {
   /** 正在把结果写回 D1 */
   private finishing: Promise<void> | null = null;
   private plan: JobPlan | null = null;
+  /** 最近记下的那次失败，免得同一次记两遍 */
+  private noted: unknown = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -100,6 +103,7 @@ export class GenerationJob extends DurableObject<Env> {
       create table if not exists meta (key text primary key, value text not null);
       create table if not exists chunks (seq integer primary key autoincrement, text text not null);
       create table if not exists calls (n integer primary key autoincrement, started_at integer, ended_at integer, reason text, usage text, error text);
+      create table if not exists failures (n integer primary key autoincrement, at integer not null, record text not null);
     `);
     const read = <T>(key: string) => {
       const row = this.sql.exec<{ value: string }>("select value from meta where key = ?", key).toArray()[0];
@@ -147,7 +151,7 @@ export class GenerationJob extends DurableObject<Env> {
     // 收尾时来的订阅者等结果落库再答复，否则它看到“结束”却读不到正文
     await this.finishing;
     if (!this.state) return new Response("unknown job", { status: 404 });
-    if (this.state.status === "running" && !this.active) await this.finish("interrupted", RESTARTED);
+    if (this.state.status === "running" && !this.active) await this.restarted();
     const state = this.state;
     let self: ReadableStreamDefaultController<Uint8Array>;
     const body = new ReadableStream<Uint8Array>({
@@ -173,22 +177,32 @@ export class GenerationJob extends DurableObject<Env> {
   async probe(model: ModelSnapshot, apiKey: string): Promise<ProbeResult> {
     const origin = originSeenBy(model.baseUrl);
     const started = Date.now();
+    const reply = noReply();
     try {
       const request: ModelRequest = { system: ["你是连接测试。"], messages: [{ role: "user", content: "只回复一个字：好" }], maxOutput: Math.min(4000, model.caps.maxOutput) };
-      for await (const event of streamModel(model, apiKey, request, AbortSignal.timeout(90_000))) {
+      for await (const event of streamModel(model, apiKey, request, AbortSignal.timeout(90_000), reply)) {
         if (event.type === "text" || event.type === "end") break;
       }
       return { ok: true, ms: Date.now() - started, origin: await origin };
     } catch (error) {
-      return { ok: false, message: classifyError(error).message, origin: await origin };
+      const failure = classifyError(error);
+      await recordFailure(getDb(this.env), {
+        id: newId(), createdAt: Date.now(), source: "test", outcome: "failed", providerName: model.providerName, modelLabel: model.label, ...describeFailure(failure, error, reply, apiKey),
+      });
+      return { ok: false, message: failure.message, origin: await origin };
     }
   }
 
-  async discover(model: Pick<ModelSnapshot, "protocol" | "baseUrl">, apiKey: string): Promise<{ ok: true; models: DiscoveredModel[] } | { ok: false; message: string }> {
+  async discover(model: Pick<ModelSnapshot, "protocol" | "baseUrl" | "providerName">, apiKey: string): Promise<{ ok: true; models: DiscoveredModel[] } | { ok: false; message: string }> {
+    const reply = noReply();
     try {
-      return { ok: true, models: await listModels(model, apiKey) };
+      return { ok: true, models: await listModels(model, apiKey, reply) };
     } catch (error) {
-      return { ok: false, message: classifyError(error).message };
+      const failure = classifyError(error);
+      await recordFailure(getDb(this.env), {
+        id: newId(), createdAt: Date.now(), source: "discover", outcome: "failed", providerName: model.providerName, ...describeFailure(failure, error, reply, apiKey),
+      });
+      return { ok: false, message: failure.message };
     }
   }
 
@@ -199,7 +213,7 @@ export class GenerationJob extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(Date.now() + HEARTBEAT);
         return;
       }
-      await this.finish("interrupted", RESTARTED);
+      await this.restarted();
       return;
     }
     if (!this.state.synced) {
@@ -221,7 +235,9 @@ export class GenerationJob extends DurableObject<Env> {
         columns: { keyCipher: true },
       });
       if (!provider) throw new ModelError("not_found", "这个模型已经被管理员撤下，请换一个模型");
-      const apiKey = await openKey(this.env, plan.model.providerId, provider.keyCipher);
+      const apiKey = await openKey(this.env, plan.model.providerId, provider.keyCipher).catch(() => {
+        throw new ModelError("auth", "存着的 API Key 解不开，多半是 MASTER_KEY 换过了。请在“模型”页重新填一次 Key", "这个模型的接入信息失效了。请告诉管理员，或先换一个模型");
+      });
 
       if (plan.mode === "segmented") await this.writeSegments(plan, apiKey, control);
       else await this.writeWhole(plan, apiKey, control);
@@ -232,8 +248,8 @@ export class GenerationJob extends DurableObject<Env> {
         return;
       }
       const failure = control.signal.aborted ? new ModelError("timeout", "生成时间太长，已停止") : classifyError(error);
-      // 作者看到的是简化过的说法，厂商的原话留在日志里给管理员查
-      console.warn("job failed", plan.jobId, plan.model.modelName, failure.kind, failure.message);
+      // 作者看到的是简化过的说法，厂商的原话在失败记录里给管理员查
+      if (failure !== this.noted) this.note(failure);
       if (failure.kind === "refused") await this.finish("refused", failure.forAuthor);
       else await this.finish(this.text.trim() ? "interrupted" : "failed", failure.forAuthor);
     } finally {
@@ -241,6 +257,19 @@ export class GenerationJob extends DurableObject<Env> {
       clearInterval(ping);
       this.active = null;
     }
+  }
+
+  /** 记下一次失败，收尾时和结果一起写进 D1。后来重试成功的也记，管理员才看得出哪家不稳 */
+  private note(error: ModelError, original: unknown = null, reply = noReply(), apiKey = "") {
+    const record = describeFailure(error, original, reply, apiKey);
+    this.sql.exec("insert into failures (at, record) values (?, ?)", Date.now(), JSON.stringify(record));
+    this.noted = error;
+    console.warn("model call failed", this.plan!.jobId, this.plan!.model.modelName, record.kind, record.message);
+  }
+
+  private async restarted(): Promise<void> {
+    this.note(new ModelError("interrupted", RESTARTED));
+    await this.finish("interrupted", RESTARTED);
   }
 
   /** 一次写完。输出被截断或字数明显不够时才补调用 */
@@ -310,10 +339,11 @@ export class GenerationJob extends DurableObject<Env> {
       let failure: unknown = null;
       // 模型可能回答“没什么可写的了”，确认不是这个记号之前先不显示
       let held = mayDecline ? "" : null;
+      const reply = noReply();
       const signal = AbortSignal.any([control.signal, AbortSignal.timeout(CALL_TIMEOUT)]);
       try {
         const request: ModelRequest = { system: plan.system, messages, maxOutput: plan.maxOutput };
-        for await (const event of streamModel(plan.model, apiKey, request, signal)) {
+        for await (const event of streamModel(plan.model, apiKey, request, signal, reply)) {
           if (event.type === "text") {
             this.setPhase("writing");
             if (held !== null) {
@@ -346,6 +376,7 @@ export class GenerationJob extends DurableObject<Env> {
       if (!failure) return { reason: reason!, wroteNothing: !written };
       if (control.signal.aborted) throw failure;
       const error = signal.aborted ? new ModelError("timeout", "模型超过 10 分钟没有写完，已停止等待") : classifyError(failure);
+      this.note(error, failure, reply, apiKey);
       if (written || !error.retryable || attempt >= delays.length) throw error;
       const wait = Math.min(Math.max(delays[attempt]!, error.retryAfter ?? 0), 60_000);
       this.setPhase("retrying", `${error.message.split("：")[0]}，${Math.round(wait / 1000)} 秒后重试`);
@@ -483,6 +514,8 @@ export class GenerationJob extends DurableObject<Env> {
     const running = and(eq(generationJobs.id, plan.jobId), eq(generationJobs.status, "running"));
     const { input, cacheRead, cacheWrite, output } = state.usage;
     const inputTokens = input + cacheRead + cacheWrite;
+    const outcome = state.status === "done" ? "recovered" : state.status === "cancelled" ? "cancelled" : text ? "partial" : "failed";
+    const failed = this.sql.exec<{ n: number; at: number; record: string }>("select n, at, record from failures order by n limit 50").toArray();
     const once = sql`exists (select 1 from ${generationJobs} where ${running})`;
     try {
       const sink = plan.sink;
@@ -514,6 +547,13 @@ export class GenerationJob extends DurableObject<Env> {
             ...(text === "" && state.status === "cancelled" ? { disposition: "auto" as const } : {}),
           })
           .where(running),
+        ...failed.map(({ n, at, record }) =>
+          insertFailure(db, {
+            id: `${plan.jobId}-${n}`, createdAt: at, source: "job", outcome, authorId: plan.authorId, jobId: plan.jobId, action: plan.action,
+            providerName: plan.model.providerName, modelLabel: plan.model.label, ...(JSON.parse(record) as FailureText),
+          }),
+        ),
+        ...(failed.length ? [dropOldFailures(db)] : []),
       ]);
       this.setState({ ...state, synced: true });
       await this.ctx.storage.setAlarm(Date.now() + CLEANUP_AFTER);

@@ -8,6 +8,7 @@ import { assemble, isProse } from "../ai/context";
 import { gather } from "../ai/gather";
 import { helperPrompt } from "../ai/helpers";
 import type { ContextManifest, ModelSnapshot } from "../ai/types";
+import { recordFailure } from "../failures";
 import type { JobPlan } from "../jobs/runner";
 import { ApiError, type AppContext, type AppEnv, type Db, getDb, newId, notFound, readBody, utcDate } from "../lib";
 import { actionDefaults, aiModels, aiProviders, chapterBodies, chapters, generationJobs, usageDaily } from "../schema";
@@ -110,6 +111,10 @@ async function launch(c: AppContext, job: Launch): Promise<Job> {
     await jobStub(c.env, job.snapshot.region, id).start({ ...job.plan, jobId: id, authorId, action: job.action, model: job.snapshot });
   } catch (error) {
     console.error("start job failed", id, error);
+    await recordFailure(db, {
+      id: `${id}-start`, createdAt: Date.now(), source: "job", kind: "interrupted", outcome: "failed", message: "任务没能启动，没有向厂商发出请求", detail: String(error).slice(0, 500),
+      authorId, jobId: id, action: job.action, providerName: job.snapshot.providerName, modelLabel: job.snapshot.label,
+    });
     await db
       .update(generationJobs)
       .set({ status: "failed", error: "任务没能启动，请再试一次", finishedAt: Date.now() })
@@ -183,12 +188,16 @@ async function settleStale(c: AppContext, db: Db, jobs: { id: string; status: st
   const old = jobs.filter((j) => j.status === "running" && Date.now() - j.createdAt > 45 * 60 * 1000).slice(0, 5);
   await Promise.all(
     old.map(async (j) => {
-      const row = await db.query.generationJobs.findFirst({ where: eq(generationJobs.id, j.id), columns: { model: true } });
+      const row = await db.query.generationJobs.findFirst({ where: eq(generationJobs.id, j.id), columns: { model: true, action: true, authorId: true } });
       if (!row || (await jobStub(c.env, row.model.region, j.id).status()) === "running") return;
       await db
         .update(generationJobs)
         .set({ status: "failed", error: "任务没有正常结束", finishedAt: Date.now() })
         .where(and(eq(generationJobs.id, j.id), eq(generationJobs.status, "running")));
+      await recordFailure(db, {
+        id: `${j.id}-stale`, createdAt: Date.now(), source: "job", kind: "interrupted", outcome: "failed", message: "任务没有正常结束，已经找不到它的进度",
+        authorId: row.authorId, jobId: j.id, action: row.action, providerName: row.model.providerName, modelLabel: row.model.label,
+      });
     }),
   );
 }

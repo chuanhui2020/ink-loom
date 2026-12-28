@@ -502,6 +502,7 @@ kbd { padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px; backg
   .points textarea { min-height: 44px; }
   .statusbar { min-height: 56px; }
   .novel-title, .points + .link, .tab-foot .link { min-height: 44px; }
+  .people.failures summary { padding-block: 12px; }
 }
 
 /* 作者管理 */
@@ -528,6 +529,15 @@ kbd { padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px; backg
 .tag.bad { border-color: var(--danger); color: var(--danger); }
 .secret { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet); }
 .secret code { font: 600 18px/1.5 ui-monospace, Consolas, monospace; user-select: all; }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-bottom: 16px; }
+.filters label { display: flex; align-items: center; gap: 8px; }
+.people.failures li { display: block; }
+.failures p { margin-top: 4px; overflow-wrap: anywhere; }
+.failures .meta { color: var(--soft); font-size: 13px; }
+.failures details { margin-top: 6px; font-size: 13px; }
+.failures summary { width: fit-content; padding-block: 2px; }
+.failures pre { max-height: 260px; margin: 6px 0 0; padding: 10px 12px; overflow: auto; border-radius: 6px; background: var(--bg); font: 12.5px/1.6 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.more { margin-top: 16px; }
 .invite-form { display: flex; gap: 8px; margin-bottom: 8px; }
 .invite-form input { flex: 1; min-width: 0; }
 .invite-form + .hint { margin-bottom: 18px; }

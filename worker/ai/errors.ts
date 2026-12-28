@@ -1,7 +1,9 @@
+import type { FailureKind } from "../../shared/types";
+
 /** 模型调用的失败，已经分好类 */
 export class ModelError extends Error {
   constructor(
-    readonly kind: "auth" | "region" | "quota" | "not_found" | "bad_request" | "refused" | "transient" | "timeout",
+    readonly kind: FailureKind,
     message: string,
     /** 给作者看的说法。Key、地址和额度归管理员管，厂商的原话只给管理员看 */
     readonly forAuthor: string = message,
@@ -52,8 +54,14 @@ export function classifyError(error: unknown): ModelError {
   if (status === 404) return new ModelError("not_found", `找不到这个模型，请检查模型名和接口地址：${raw}`, `这个模型现在用不了。${ASK_ADMIN}`);
   if (status === 408 || status === 409 || status === 429 || status >= 500 || status === 0) {
     const seconds = Number(header(e.headers, "retry-after"));
-    const label = status === 429 ? "厂商限流" : status === 529 || /overloaded/.test(text) ? "厂商过载" : status ? `厂商服务异常（${status}）` : "连不上厂商";
+    const label = status === 429 ? "厂商限流" : status === 529 || /overloaded/.test(text) ? "厂商过载" : status ? `厂商服务异常（${status}）` : e.error ? "厂商写到一半报错" : "连不上厂商";
     return new ModelError("transient", `${label}：${raw}`, `${label}。请过一会儿再试，或先换一个模型`, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null);
   }
-  return new ModelError("bad_request", `厂商拒绝了请求参数：${raw}`);
+  return new ModelError("bad_request", `厂商拒绝了请求参数：${raw}`, `厂商没有接受这次请求。${ASK_ADMIN}`);
+}
+
+/** 有的厂商报错时会把 Key 原样带回来，存之前抹掉 */
+export function scrub(text: string, apiKey: string): string {
+  const known = apiKey.length >= 6 ? text.replaceAll(apiKey, `…${apiKey.slice(-4)}`) : text;
+  return known.replace(/\b(sk|rk|pk)-[\w*.-]{6,}/g, "$1-…").replace(/\bBearer\s+\S+/gi, "Bearer …");
 }

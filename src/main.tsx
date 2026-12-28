@@ -6,6 +6,7 @@ import { ApiFailure, errorText } from "./api";
 import { queryClient, useMe } from "./data";
 import type { Role } from "../shared/types";
 import { Authors, Invites } from "./pages/Admin";
+import { Failures } from "./pages/Failures";
 import { Login } from "./pages/Login";
 import { Models } from "./pages/Models";
 import { Settings } from "./pages/Settings";
@@ -50,6 +51,7 @@ const router = createBrowserRouter([
         children: [
           { path: "/studio/admin", element: <Authors /> },
           { path: "/studio/admin/models", element: <Models /> },
+          { path: "/studio/admin/failures", element: <Failures /> },
           { path: "/studio/admin/invites", element: <Invites /> },
         ],
       },
