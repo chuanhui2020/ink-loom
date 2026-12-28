@@ -1,4 +1,4 @@
-/** 本地试用：npm run fake-model，然后在设置里添加一家自定义供应商，地址 http://localhost:8799/v1 */
+/** 本地试用：npm run fake-model，然后用管理员账号在“模型”页添加“其他兼容接口”，地址 http://localhost:8799/v1，Key 随便填 */
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
 import { fakeModel } from "./fake-model.ts";

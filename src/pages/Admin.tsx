@@ -101,7 +101,7 @@ function AuthorList() {
                   label: "删除账号",
                   danger: true,
                   onSelect: () => {
-                    const typed = prompt(`删除后，这个账号的 ${a.novelCount} 部作品、设定、历史版本和模型配置都无法恢复。只是不想让对方登录的话，停用就够了。\n要继续，请输入对方的邮箱：${a.email}`);
+                    const typed = prompt(`删除后，这个账号的 ${a.novelCount} 部作品、设定和历史版本都无法恢复。只是不想让对方登录的话，停用就够了。\n要继续，请输入对方的邮箱：${a.email}`);
                     if (typed !== null) void act(() => api("DELETE", `/admin/authors/${a.id}`, { email: typed }), "账号已删除");
                   },
                 },
