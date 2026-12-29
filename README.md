@@ -116,7 +116,7 @@ test/        单元测试、接口测试和假模型
 docs/        项目计划
 ```
 
-设计上的取舍见 [docs/PLAN.md](docs/PLAN.md)。
+设计上的取舍见 [docs/PLAN.md](docs/PLAN.md)，上下文的后续优化见 [docs/CONTEXT-PLAN.md](docs/CONTEXT-PLAN.md)。
 
 ## 开发命令
 
