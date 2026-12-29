@@ -192,6 +192,72 @@ describe.concurrent("生成任务", () => {
     expect((await author.call<NovelDetail>("GET", `/novels/${novelId}`)).volumes[0]!.summary).not.toBe("");
   });
 
+  test("作者改过的摘要，自动和批量重写都不动；作者点了重新写才换掉", async ({ expect }) => {
+    const { author, chapterId, novelId, model, generate, seen, follow } = tools(await Kit.create());
+    const modelId = await model("fake-plain");
+    const meta = async () => (await author.detail(novelId)).chapters[0]!;
+    await author.write(chapterId, "雨停了。");
+    await follow((await generate({ action: "summarize", modelId, keepEdited: true })).id);
+    const first = await meta();
+    expect(first).toMatchObject({ summaryEdited: false, summaryAt: expect.any(Number) });
+
+    // 正文改了，原样再交一次：仍然适用，不算改过
+    const second = await author.write(chapterId, "雨停了。沈砚走了。");
+    await author.call("PATCH", `/chapters/${chapterId}`, { summary: first.summary });
+    expect(await meta()).toMatchObject({ summaryEdited: false, summaryVersion: second.version, summaryAt: first.summaryAt });
+
+    await author.call("PATCH", `/chapters/${chapterId}`, { summary: "作者写的摘要" });
+    expect(await meta()).toMatchObject({ summaryEdited: true, summary: "作者写的摘要" });
+    const res = await author.raw("POST", `/chapters/${chapterId}/generate`, { action: "summarize", modelId, keepEdited: true });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ code: "summary_edited" });
+    expect(await seen()).toHaveLength(1);
+
+    await follow((await generate({ action: "summarize", modelId })).id);
+    expect(await meta()).toMatchObject({ summaryEdited: false, summary: first.summary });
+    // 清空了就等于没有，可以再自动写
+    await author.call("PATCH", `/chapters/${chapterId}`, { summary: "" });
+    expect(await meta()).toMatchObject({ summaryEdited: false, summaryVersion: null, summaryAt: null });
+  });
+
+  test("生成期间作者改了摘要，以作者的为准", async ({ expect }) => {
+    const { author, chapterId, novelId, model, generate, follow } = tools(await Kit.create());
+    const modelId = await model("fake-slow");
+    await author.write(chapterId, "雨停了。");
+    const { volumeId } = (await author.detail(novelId)).chapters[0]!;
+    const chapterJob = await generate({ action: "summarize", modelId });
+    await author.call("PATCH", `/chapters/${chapterId}`, { summary: "作者抢先写的" });
+    const volumeJob = await author.call<Job>("POST", `/volumes/${volumeId}/summarize`, { modelId });
+    await author.call("PATCH", `/volumes/${volumeId}`, { summary: "作者写的卷摘要" });
+    for (const job of [chapterJob, volumeJob]) expect((await follow(job.id)).status).toBe("done");
+    const detail = await author.detail(novelId);
+    expect(detail.chapters[0]).toMatchObject({ summary: "作者抢先写的", summaryEdited: true });
+    expect(detail.volumes[0]).toMatchObject({ summary: "作者写的卷摘要", summaryEdited: true });
+  });
+
+  test("卷摘要记着自己是根据什么时候的章摘要写的", async ({ expect }) => {
+    const { author, chapterId, novelId, model, generate, follow } = tools(await Kit.create());
+    const modelId = await model("fake-plain");
+    await author.write(chapterId, "雨停了。");
+    await follow((await generate({ action: "summarize", modelId })).id);
+    const { volumeId } = (await author.detail(novelId)).chapters[0]!;
+    await follow((await author.call<Job>("POST", `/volumes/${volumeId}/summarize`, { modelId, keepEdited: true })).id);
+    const stale = async () => {
+      const { volumes, chapters } = await author.detail(novelId);
+      return chapters[0]!.summaryAt! > volumes[0]!.summaryAt!;
+    };
+    expect(await stale()).toBe(false);
+    await author.call("PATCH", `/chapters/${chapterId}`, { summary: "改了" });
+    expect(await stale()).toBe(true);
+    // 看过以后觉得卷摘要仍然适用
+    const { summary } = (await author.detail(novelId)).volumes[0]!;
+    await author.call("PATCH", `/volumes/${volumeId}`, { summary });
+    expect(await stale()).toBe(false);
+    expect((await author.detail(novelId)).volumes[0]!.summaryEdited).toBe(false);
+    await author.call("PATCH", `/volumes/${volumeId}`, { summary: "作者的卷摘要" });
+    expect((await author.raw("POST", `/volumes/${volumeId}/summarize`, { modelId, keepEdited: true })).status).toBe(409);
+  });
+
   test("缺少必要内容时直接说明，不会发起调用", async ({ expect }) => {
     const { author, chapterId, model, seen } = tools(await Kit.create());
     await author.call("PATCH", `/chapters/${chapterId}`, { brief: { points: [], characters: [], ending: "", targetWords: null, extra: "" } });

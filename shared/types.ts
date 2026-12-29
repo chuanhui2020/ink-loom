@@ -83,7 +83,17 @@ export type Novel = {
   updatedAt: number;
 };
 
-export type Volume = { id: string; title: string; position: number; outline: string; summary: string };
+export type Volume = {
+  id: string;
+  title: string;
+  position: number;
+  outline: string;
+  summary: string;
+  /** 摘要被作者改过，自动和批量重写都要跳过 */
+  summaryEdited: boolean;
+  /** 摘要是根据什么时候的章摘要写的。比它晚的章摘要，卷摘要里没有 */
+  summaryAt: number | null;
+};
 
 export type ChapterMeta = {
   id: string;
@@ -96,6 +106,10 @@ export type ChapterMeta = {
   summary: string;
   /** 摘要是根据哪个版本写的；空表示没有摘要 */
   summaryVersion: number | null;
+  /** 摘要被作者改过，自动和批量重写都要跳过 */
+  summaryEdited: boolean;
+  /** 摘要内容最近一次变动的时间 */
+  summaryAt: number | null;
   publishedAt: number | null;
   publishedVersion: number | null;
   publishedTitle: string | null;
@@ -250,6 +264,8 @@ export type GenerateInput = {
   selection?: string;
   after?: string;
   anchor?: JobAnchor;
+  /** 写摘要时：作者改过的就不动 */
+  keepEdited?: boolean;
   /** 上下文里手动钉住和排除的条目 */
   pins?: string[];
   excludes?: string[];

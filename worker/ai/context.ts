@@ -59,6 +59,17 @@ function templateText(settings: NovelSettings): string {
   ].filter(Boolean).join("\n\n");
 }
 
+type Past = { of: "volume" | "chapter"; id: string; title: string; summary: string };
+
+/** 前面的事：远处用卷摘要，没写卷摘要就退回到各章摘要；本卷用章摘要。按先后排 */
+export function earlierSummaries(source: Pick<ContextSource, "earlierVolumes" | "earlierChapters">): Past[] {
+  const past = (of: Past["of"], x: { id: string; title: string; summary: string }): Past => ({ of, id: x.id, title: x.title, summary: x.summary.trim() });
+  return [
+    ...source.earlierVolumes.flatMap((v) => (v.summary.trim() ? [past("volume", v)] : v.chapters.map((c) => past("chapter", c)))),
+    ...source.earlierChapters.map((c) => past("chapter", c)),
+  ];
+}
+
 const mentions = (entry: BibleEntry, text: string) => [entry.name, ...entry.aliases].some((n) => n.trim() && text.includes(n.trim()));
 
 export function targetWordsFor(action: Action, input: GenerateInput, source: Pick<ContextSource, "brief" | "settings">): number | null {
@@ -131,18 +142,14 @@ export function assemble(source: ContextSource, input: GenerateInput, model: Mod
   if (settings.outline.trim()) drafts.push({ key: "outline:novel", kind: "outline", title: "全书大纲", text: `【全书大纲】供你把握方向，不要提前写到后面的情节。\n${settings.outline.trim()}`, optional: true, rank: 24 });
   if (source.volume.outline.trim()) drafts.push({ key: "outline:volume", kind: "outline", title: `本卷大纲：${source.volume.title}`, text: `【本卷大纲：${source.volume.title}】\n${source.volume.outline.trim()}`, optional: true, rank: 23 });
 
-  const summaries: Draft[] = [];
-  for (const v of source.earlierVolumes) {
-    // 远处用卷摘要；没写卷摘要就退回到各章摘要
-    if (v.summary.trim()) summaries.push({ key: `volume:${v.id}`, kind: "summary", title: `卷摘要：${v.title}`, text: `【${v.title}】${v.summary.trim()}`, optional: true, rank: 30 });
-    else for (const c of v.chapters) summaries.push({ key: `summary:${c.id}`, kind: "summary", title: `章摘要：${c.title}`, text: `【${c.title}】${c.summary.trim()}`, optional: true, rank: 0 });
-  }
-  for (const c of source.earlierChapters) summaries.push({ key: `summary:${c.id}`, kind: "summary", title: `章摘要：${c.title}`, text: `【${c.title}】${c.summary.trim()}`, optional: true, rank: 0 });
-  // 越近的章越重要
-  summaries.forEach((s, i) => {
-    if (s.rank === 0) s.rank = 40 + (summaries.length - i);
+  earlierSummaries(source).forEach(({ of, id, title, summary }, i, all) => {
+    const volume = of === "volume";
+    drafts.push({
+      key: `${volume ? "volume" : "summary"}:${id}`, kind: "summary", title: `${volume ? "卷" : "章"}摘要：${title}`, text: `【${title}】${summary}`, optional: true,
+      // 越近的章越重要
+      rank: volume ? 30 : 40 + (all.length - i),
+    });
   });
-  drafts.push(...summaries);
 
   if (source.previous?.body.trim()) {
     const { id, title, body } = source.previous;

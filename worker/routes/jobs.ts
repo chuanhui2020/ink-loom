@@ -30,6 +30,7 @@ const InputSchema = z.object({
   anchor: z
     .object({ from: z.number().int(), to: z.number().int(), version: z.number().int(), before: z.string().max(200), after: z.string().max(200), original: z.string().max(60_000) })
     .optional(),
+  keepEdited: z.boolean().optional(),
   pins: z.array(z.string()).max(200).optional(),
   excludes: z.array(z.string()).max(500).optional(),
 }) satisfies z.ZodType<GenerateInput>;
@@ -131,6 +132,11 @@ function checkInput(input: GenerateInput, points: string[]) {
   if (["rewrite", "polish", "expand", "condense"].includes(input.action) && !input.selection?.trim()) throw new ApiError(400, "no_selection", "先选中要处理的文字");
 }
 
+/** 批量和自动写摘要不能盖掉作者改过的。界面上已经跳过了，这里防的是作者刚刚才改 */
+function checkEdited(keepEdited: boolean | undefined, current: { summary: string; summaryEdited: boolean }) {
+  if (keepEdited && current.summaryEdited && current.summary.trim()) throw new ApiError(409, "summary_edited", "这份摘要你改过，没有重写");
+}
+
 async function generateForChapter(c: AppContext, chapterId: string, input: GenerateInput, extra: { groupId?: string; prior?: string } = {}): Promise<Job> {
   const db = getDb(c.env);
   const authorId = c.var.user.id;
@@ -159,6 +165,7 @@ async function generateForChapter(c: AppContext, chapterId: string, input: Gener
   if (input.action === "check" && !source.brief.points.some((p) => p.trim())) throw new ApiError(400, "no_points", "先写本章要点再检查");
   let text = "";
   if (input.action === "summarize") {
+    checkEdited(input.keepEdited, chapter);
     text = proseToPlain((await db.query.chapterBodies.findFirst({ where: eq(chapterBodies.chapterId, chapterId) }))!.draft);
     if (!text.trim()) throw new ApiError(400, "no_text", "这一章还没有内容，没法写摘要");
   }
@@ -169,7 +176,7 @@ async function generateForChapter(c: AppContext, chapterId: string, input: Gener
     plan: {
       system: prompt.system, user: prompt.user, mode: "oneshot", points: [], targetWords: null, prior: "", maxCalls: 1,
       maxOutput: Math.min(snapshot.caps.maxOutput, prompt.words * 3 + (snapshot.caps.thinking === "none" ? 500 : 16_000)),
-      sink: input.action === "summarize" ? { kind: "chapterSummary", id: chapterId, version: chapter.version } : null,
+      sink: input.action === "summarize" ? { kind: "chapterSummary", id: chapterId, version: chapter.version, was: chapter.summary } : null,
     },
   });
 }
@@ -214,9 +221,12 @@ export const jobRoutes = new Hono<AppEnv>()
     return c.json({ items, inputTokens, budgetTokens, outputTokens, estimatedCostMicros });
   })
   .post("/volumes/:id/summarize", async (c) => {
-    const input = await readBody(c, z.object({ modelId: z.string().optional(), params: ParamsSchema.optional() }));
+    const input = await readBody(c, z.object({ modelId: z.string().optional(), params: ParamsSchema.optional(), keepEdited: z.boolean().optional() }));
     const db = getDb(c.env);
+    // 在读章摘要之前取时间，之后才变的章摘要都算没包含进来
+    const at = Date.now();
     const volume = await ownVolume(db, c.req.param("id"), c.var.user.id);
+    checkEdited(input.keepEdited, volume);
     const rows = await db
       .select({ id: chapters.id, title: chapters.title, summary: chapters.summary })
       .from(chapters)
@@ -225,14 +235,14 @@ export const jobRoutes = new Hono<AppEnv>()
     const summaries = rows.filter((r) => r.summary.trim());
     if (!summaries.length) throw new ApiError(400, "no_summaries", "这一卷还没有章节摘要，先给各章写摘要");
     const { source } = await gather(db, rows[0]!.id, c.var.user.id);
-    const { id: modelId, snapshot } = await pickModel(db, c.var.user.id, { action: "summarizeVolume", ...input });
+    const { id: modelId, snapshot } = await pickModel(db, c.var.user.id, { action: "summarizeVolume", modelId: input.modelId, params: input.params });
     const prompt = helperPrompt("summarizeVolume", source, { summaries });
     return c.json(
       await launch(c, {
         novelId: volume.novelId, chapterId: null, volumeId: volume.id, action: "summarizeVolume", modelId, snapshot, input: { action: "summarizeVolume" }, manifest: [],
         plan: {
           system: prompt.system, user: prompt.user, mode: "oneshot", points: [], targetWords: null, prior: "", maxCalls: 1,
-          maxOutput: Math.min(snapshot.caps.maxOutput, 18_000), sink: { kind: "volumeSummary", id: volume.id },
+          maxOutput: Math.min(snapshot.caps.maxOutput, 18_000), sink: { kind: "volumeSummary", id: volume.id, at, was: volume.summary },
         },
       }),
       201,

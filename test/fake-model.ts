@@ -26,7 +26,7 @@ function script(model: string, call: number, prompt: string, last: string): Scri
   const target = Number((/全章约 (\d+) 字/.exec(last) ?? /约 (\d+) 字/.exec(last))?.[1] ?? 200);
   const ok = (text: string, more: Partial<Script> = {}): Script => ({ text, reason: "stop", ...more });
   if (/只输出摘要|只输出这几行|没有发现问题/.test(last)) {
-    if (last.includes("只输出摘要")) return ok("沈砚雨夜赴约，收到一封带旧印的信；印主十年前已死。结尾停在她的指尖碰到火漆。", { delay: 20 });
+    if (last.includes("只输出摘要")) return ok("沈砚雨夜赴约，收到一封带旧印的信；印主十年前已死。结尾停在她的指尖碰到火漆。", { delay: model === "fake-slow" ? 400 : 20 });
     if (last.includes("没有发现问题")) return ok("- 第 2 条要点里沈砚用左手拔刀，但设定写他左手已废。", { delay: 20 });
     return ok("- 沈砚冒雨赶到旧宅，发现约他的人不是写信的人\n- 两人对质，得知旧印重新出现\n- 有人在外窥探，沈砚追出去扑了空\n- 回来时信已经不见了", { delay: 20 });
   }

@@ -1,16 +1,24 @@
-import type { BibleEntry, ChapterBrief, ChapterMeta, ModelCaps } from "../../shared/types";
+import type { BibleEntry, ChapterBrief, ChapterMeta, ModelCaps, Volume } from "../../shared/types";
 
-export type Check = { key: string; text: string; fix?: "summaries" | "segmented" | "bible" };
+export type Check = { key: string; text: string; fix?: "summaries" | "segmented" | "bible" | "story" };
 
 export const mentioned = (entry: BibleEntry, text: string) => [entry.name, ...entry.aliases].some((n) => n.trim() && text.includes(n.trim()));
 export const lacksSummary = (c: ChapterMeta) => c.wordCount > 0 && !c.summary.trim();
 export const staleSummary = (c: ChapterMeta) => !!c.summary.trim() && c.summaryVersion !== null && c.version > c.summaryVersion;
+/** 该由模型写的：还没有的，和过期了但作者没改过的。作者改过的只提醒 */
+export const wantsSummary = (c: ChapterMeta) => lacksSummary(c) || (staleSummary(c) && !c.summaryEdited);
+/** 卷摘要写好以后，这一卷又有章摘要变过。没记时间的是老数据，比记了时间的都早 */
+export const staleVolume = (v: Volume, chapters: ChapterMeta[]) =>
+  !!v.summary.trim() && chapters.some((c) => c.volumeId === v.id && c.summaryAt !== null && c.summaryAt > (v.summaryAt ?? 0));
+
+/** 写下一章时要靠摘要了解的那些章。最近写过的一章会整章带上，不靠摘要 */
+export const summarized = (earlier: ChapterMeta[]) => earlier.filter((c) => c.wordCount > 0).slice(0, -1);
 
 /** 生成前的提醒。只提醒，不拦着 */
 export function checkBrief(input: {
-  brief: ChapterBrief; defaultWords: number; earlier: ChapterMeta[]; bible: BibleEntry[]; caps: ModelCaps | null; segmented: boolean;
+  brief: ChapterBrief; defaultWords: number; earlier: ChapterMeta[]; /** 前面各卷 */ volumes: Volume[]; bible: BibleEntry[]; caps: ModelCaps | null; segmented: boolean;
 }): Check[] {
-  const { brief, earlier, bible, caps } = input;
+  const { brief, earlier, volumes, bible, caps } = input;
   const points = brief.points.map((p) => p.trim()).filter(Boolean);
   if (!points.length) return [];
   const checks: Check[] = [];
@@ -23,9 +31,15 @@ export function checkBrief(input: {
   if (short) checks.push({ key: "short", text: `有 ${short} 条要点太短。写清楚谁做了什么、结果怎样。` });
   if (!brief.ending.trim()) checks.push({ key: "ending", text: "没写章末停在哪，模型会自己找地方收尾。" });
 
-  // 上一章会整章带上，更早的靠摘要
-  const missing = earlier.filter((c) => c.wordCount > 0).slice(0, -1).filter(lacksSummary);
-  if (missing.length) checks.push({ key: "summaries", text: `前面有 ${missing.length} 章没有摘要，模型不知道那几章写了什么。`, fix: "summaries" });
+  const past = summarized(earlier);
+  const missing = past.filter(lacksSummary).length;
+  const stale = past.filter((c) => staleSummary(c) && !c.summaryEdited).length;
+  const old = volumes.filter((v) => staleVolume(v, earlier));
+  const oldVolumes = old.filter((v) => !v.summaryEdited).length;
+  const gaps = [missing && `${missing} 章没有摘要`, stale && `${stale} 章写完摘要后又改过`, oldVolumes && `${oldVolumes} 卷的卷摘要过时了`].filter(Boolean);
+  if (gaps.length) checks.push({ key: "summaries", text: `前面有 ${gaps.join("，")}。模型了解的前情会不全或不准。`, fix: "summaries" });
+  const edited = [...past.filter((c) => staleSummary(c) && c.summaryEdited), ...old.filter((v) => v.summaryEdited)].map((x) => `《${x.title}》`);
+  if (edited.length) checks.push({ key: "edited", text: `${edited.slice(0, 3).join("")}${edited.length > 3 ? `等 ${edited.length} 处` : ""}的摘要你改过，之后内容又变了，看看还准不准。`, fix: "story" });
   const text = [...points, brief.ending, brief.extra].join("\n");
   const blank = bible.filter((e) => (brief.characters.includes(e.id) || mentioned(e, text)) && !e.content.trim());
   if (blank.length) checks.push({ key: "blank", text: `${blank.map((e) => e.name).join("、")}还没有设定内容。`, fix: "bible" });

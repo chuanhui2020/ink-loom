@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { cleanModelProse, countProse } from "../../shared/prose";
 import { addUsage, costMicros, estimateTokens, ZERO_USAGE } from "../../shared/tokens";
 import type { Action, JobEvent, JobPhase, JobStatus, ProbeOrigin, ProbeResult, Usage } from "../../shared/types";
@@ -28,8 +28,8 @@ export type JobPlan = {
   maxCalls: number;
   /** 断点续写时已有的正文 */
   prior: string;
-  /** 辅助动作的结果写到哪里 */
-  sink: { kind: "chapterSummary"; id: string; version: number } | { kind: "volumeSummary"; id: string } | null;
+  /** 辅助动作的结果写到哪里。was 是发起时的摘要，用来看出作者有没有趁生成的时候改它；早先存下的任务没有 was 和 at */
+  sink: { kind: "chapterSummary"; id: string; version: number; was?: string } | { kind: "volumeSummary"; id: string; at?: number; was?: string } | null;
 };
 
 type State = {
@@ -534,10 +534,27 @@ export class GenerationJob extends DurableObject<Env> {
               costMicros: sql`${usageDaily.costMicros} + excluded.cost_micros`,
             },
           }),
+        // 生成期间作者改了摘要，就以作者的为准；根据更新的正文写的摘要已经先到了，也不倒退
         ...(landed && sink?.kind === "chapterSummary"
-          ? [db.update(chapters).set({ summary: text, summaryVersion: sink.version }).where(and(eq(chapters.id, sink.id), once))]
+          ? [
+              db
+                .update(chapters)
+                .set({ summary: text, summaryVersion: sink.version, summaryEdited: false, summaryAt: Date.now() })
+                .where(and(
+                  eq(chapters.id, sink.id), once,
+                  or(eq(chapters.summaryEdited, false), eq(chapters.summary, sink.was ?? "")),
+                  or(isNull(chapters.summaryVersion), lte(chapters.summaryVersion, sink.version)),
+                )),
+            ]
           : []),
-        ...(landed && sink?.kind === "volumeSummary" ? [db.update(volumes).set({ summary: text }).where(and(eq(volumes.id, sink.id), once))] : []),
+        ...(landed && sink?.kind === "volumeSummary"
+          ? [
+              db
+                .update(volumes)
+                .set({ summary: text, summaryEdited: false, summaryAt: sink.at })
+                .where(and(eq(volumes.id, sink.id), once, or(eq(volumes.summaryEdited, false), eq(volumes.summary, sink.was ?? "")))),
+            ]
+          : []),
         db
           .update(generationJobs)
           .set({

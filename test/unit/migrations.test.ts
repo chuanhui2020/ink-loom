@@ -37,3 +37,24 @@ test("供应商改为全站共用：管理员的连同模型都保留，作者�
   expect(all("select * from ai_models")).toEqual([]);
   expect(all("select * from action_defaults")).toEqual([]);
 });
+
+test("旧摘要：和生成结果一致的算模型写的，其余当作者改过", () => {
+  const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
+  for (const name of ["0000_init", "0001_admin", "0002_shared_models", "0003_failures"]) run(db, name);
+  const summaries = { model: "模型写的。", edited: "模型写的，作者改了。", hand: "作者自己写的。", none: "" };
+  for (const [id, summary] of Object.entries(summaries)) {
+    db.prepare("insert into volumes (id, novel_id, title, position, summary) values (?, 'n', ?, 0, ?)").run(id, id, summary);
+    db.prepare("insert into chapters (id, novel_id, volume_id, title, position, summary, created_at, updated_at) values (?, 'n', 'model', ?, 0, ?, 1, 1)").run(id, id, summary);
+  }
+  const job = db.prepare("insert into generation_jobs (id, author_id, novel_id, chapter_id, volume_id, group_id, action, model, request, manifest, status, disposition, text, usage, created_at) values (?, 'u', 'n', ?, ?, 'g', ?, '{}', '{}', '[]', 'done', 'auto', '模型写的。', '{}', 1)");
+  for (const id of ["model", "edited"]) {
+    job.run(`c-${id}`, id, null, "summarize");
+    job.run(`v-${id}`, null, id, "summarizeVolume");
+  }
+  run(db, "0004_summary_edits");
+  for (const table of ["chapters", "volumes"]) {
+    expect(db.prepare(`select id, summary_edited as edited, summary_at as at from ${table} order by id`).all().map((r) => ({ ...r }))).toEqual([
+      { id: "edited", edited: 1, at: null }, { id: "hand", edited: 1, at: null }, { id: "model", edited: 0, at: null }, { id: "none", edited: 0, at: null },
+    ]);
+  }
+});

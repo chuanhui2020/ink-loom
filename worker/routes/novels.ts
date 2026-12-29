@@ -5,7 +5,7 @@ import { bookToMarkdown, bookToText } from "../../shared/book";
 import { countProse } from "../../shared/prose";
 import {
   CONSTRAINT_KEYS, DEFAULT_SETTINGS, type ChapterMeta, type Novel, type NovelDetail, type NovelListItem,
-  type NovelSettings, WORDS_MAX, WORDS_MIN,
+  type NovelSettings, type Volume, WORDS_MAX, WORDS_MIN,
 } from "../../shared/types";
 import { ApiError, type AppEnv, type Db, getDb, newId, notFound, readBody } from "../lib";
 import { chapterBodies, chapters, novels, volumes } from "../schema";
@@ -38,6 +38,18 @@ const NovelPatch = z.object({
 
 export const fullSettings = (stored: Partial<NovelSettings>): NovelSettings => ({ ...DEFAULT_SETTINGS, ...stored });
 
+const volumeColumns = {
+  id: volumes.id, title: volumes.title, position: volumes.position, outline: volumes.outline,
+  summary: volumes.summary, summaryEdited: volumes.summaryEdited, summaryAt: volumes.summaryAt,
+} satisfies Record<keyof Volume, unknown>;
+
+/** 作者交来一份摘要时要改的列。内容没变表示作者看过、觉得仍然适用，不算改过 */
+export function summaryPatch(next: string | undefined, current: { summary: string; summaryEdited: boolean }) {
+  if (next === undefined) return null;
+  const empty = !next.trim();
+  return { summary: next, summaryEdited: !empty && (current.summaryEdited || next !== current.summary), empty, changed: next !== current.summary };
+}
+
 export const chapterMetaColumns = {
   id: chapters.id,
   volumeId: chapters.volumeId,
@@ -47,6 +59,8 @@ export const chapterMetaColumns = {
   wordCount: chapters.wordCount,
   summary: chapters.summary,
   summaryVersion: chapters.summaryVersion,
+  summaryEdited: chapters.summaryEdited,
+  summaryAt: chapters.summaryAt,
   publishedAt: chapters.publishedAt,
   publishedVersion: chapters.publishedVersion,
   publishedTitle: chapters.publishedTitle,
@@ -147,7 +161,7 @@ export const novelRoutes = new Hono<AppEnv>()
     const novel = await ownNovel(db, c.req.param("id"), c.var.user.id);
     const [vols, chaps] = await db.batch([
       db
-        .select({ id: volumes.id, title: volumes.title, position: volumes.position, outline: volumes.outline, summary: volumes.summary })
+        .select(volumeColumns)
         .from(volumes)
         .where(eq(volumes.novelId, novel.id))
         .orderBy(asc(volumes.position)),
@@ -250,7 +264,9 @@ export const novelRoutes = new Hono<AppEnv>()
     );
     const db = getDb(c.env);
     const volume = await ownVolume(db, c.req.param("id"), c.var.user.id);
-    if (Object.keys(patch).length) await db.update(volumes).set(patch).where(eq(volumes.id, volume.id));
+    const summary = summaryPatch(patch.summary, volume);
+    const values = { ...patch, ...(summary && { summaryEdited: summary.summaryEdited, summaryAt: summary.empty ? null : Date.now() }) };
+    if (Object.keys(values).length) await db.update(volumes).set(values).where(eq(volumes.id, volume.id));
     return c.body(null, 204);
   })
   .delete("/volumes/:id", async (c) => {

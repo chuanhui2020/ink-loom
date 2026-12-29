@@ -3,10 +3,10 @@ import { Node } from "@tiptap/pm/model";
 import { describe, expect, test } from "vitest";
 import { bookToMarkdown, bookToText, splitBook } from "../../shared/book";
 import { DEFAULT_CAPS } from "../../shared/presets";
-import { EMPTY_BRIEF, type ChapterMeta } from "../../shared/types";
+import { EMPTY_BRIEF, type ChapterMeta, type Volume } from "../../shared/types";
 import { anchorAt, around, locate } from "../../src/ai/placement";
 import { extensions, proseToJson } from "../../src/editor/doc";
-import { checkBrief, parsePoints } from "../../src/studio/checks";
+import { checkBrief, parsePoints, staleVolume, wantsSummary } from "../../src/studio/checks";
 
 const schema = getSchema(extensions);
 const doc = (body: string) => Node.fromJSON(schema, proseToJson(body));
@@ -54,9 +54,9 @@ describe("待定稿重新定位", () => {
 });
 
 describe("生成前的提醒", () => {
-  const chapter = (id: string, more: Partial<ChapterMeta> = {}) => ({ id, wordCount: 3000, summary: "", summaryVersion: null, version: 1, ...more }) as ChapterMeta;
+  const chapter = (id: string, more: Partial<ChapterMeta> = {}) => ({ id, wordCount: 3000, summary: "", summaryVersion: null, summaryEdited: false, summaryAt: null, version: 1, ...more }) as ChapterMeta;
   const keys = (points: string[], more: Partial<Parameters<typeof checkBrief>[0]> = {}) =>
-    checkBrief({ brief: { ...EMPTY_BRIEF, points, ending: "停" }, defaultWords: 3000, earlier: [], bible: [], caps: null, segmented: false, ...more }).map((c) => c.key);
+    checkBrief({ brief: { ...EMPTY_BRIEF, points, ending: "停" }, defaultWords: 3000, earlier: [], volumes: [], bible: [], caps: null, segmented: false, ...more }).map((c) => c.key);
   const point = "沈砚去旧宅赴约";
   test("要点数量和字数是否相称", () => {
     expect(keys([])).toEqual([]);
@@ -69,6 +69,30 @@ describe("生成前的提醒", () => {
   test("更早的章没有摘要才提醒，上一章会整章带上", () => {
     expect(keys(Array(4).fill(point), { earlier: [chapter("a")] })).toEqual([]);
     expect(keys(Array(4).fill(point), { earlier: [chapter("a"), chapter("b")] })).toEqual(["summaries"]);
+  });
+  test("摘要过期：模型写的可以一键更新，作者改过的只请作者看", () => {
+    const last = chapter("z");
+    const four = Array(4).fill(point);
+    const fresh = chapter("a", { summary: "有", summaryVersion: 2, version: 2 });
+    const stale = { ...fresh, version: 3 };
+    const edited = { ...stale, summaryEdited: true };
+    expect(keys(four, { earlier: [fresh, last] })).toEqual([]);
+    expect(keys(four, { earlier: [stale, last] })).toEqual(["summaries"]);
+    expect(keys(four, { earlier: [edited, last] })).toEqual(["edited"]);
+    expect(keys(four, { earlier: [stale] })).toEqual([]);
+    expect([chapter("n"), fresh, stale, edited, chapter("e", { wordCount: 0 })].map(wantsSummary)).toEqual([true, false, true, false, false]);
+  });
+  test("章摘要比卷摘要新，卷摘要就过时了", () => {
+    const four = Array(4).fill(point);
+    const volume = (more: Partial<Volume> = {}): Volume => ({ id: "v", title: "第一卷", position: 0, outline: "", summary: "卷摘要", summaryEdited: false, summaryAt: 100, ...more });
+    const earlier = [chapter("a", { volumeId: "v", summary: "有", summaryVersion: 1, summaryAt: 200 }), chapter("z", { volumeId: "w", summaryAt: null })];
+    expect(keys(four, { earlier, volumes: [volume()] })).toEqual(["summaries"]);
+    expect(keys(four, { earlier, volumes: [volume({ summaryEdited: true })] })).toEqual(["edited"]);
+    expect(keys(four, { earlier, volumes: [volume({ summaryAt: 300 })] })).toEqual([]);
+    expect(keys(four, { earlier, volumes: [volume({ summary: "" })] })).toEqual([]);
+    // 老数据没记时间：章摘要也没变过就不算过时，变过就算
+    expect(staleVolume(volume({ summaryAt: null }), [{ ...earlier[0]!, summaryAt: null }])).toBe(false);
+    expect(staleVolume(volume({ summaryAt: null }), earlier)).toBe(true);
   });
   test("超出模型单次输出能力时建议逐段写", () => {
     expect(keys(Array(8).fill(point), { defaultWords: 8000, caps: DEFAULT_CAPS })).toEqual(["limit"]);

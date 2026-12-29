@@ -6,6 +6,7 @@ import { PROVIDER_PRESETS, relayBaseUrl } from "../../shared/presets";
 import { noReply, openaiParams, readable } from "../../worker/ai/adapters";
 import { assemble, type ContextSource, tail } from "../../worker/ai/context";
 import { classifyError, scrub } from "../../worker/ai/errors";
+import { helperPrompt } from "../../worker/ai/helpers";
 import type { ModelSnapshot } from "../../worker/ai/types";
 import { trimToSeam } from "../../worker/jobs/text";
 
@@ -44,6 +45,20 @@ describe("上下文组装", () => {
     expect(kept).toContain("summary:c9");
     expect(kept).not.toContain("summary:c1");
     expect(ctx.items.find((i) => i.kind === "previous")).toMatchObject({ included: true, title: expect.stringContaining("结尾部分") });
+  });
+
+  test("前面的卷没写卷摘要时，正文和辅助动作都退回到章摘要", () => {
+    const from = source({
+      earlierVolumes: [
+        { id: "v1", title: "第一卷", summary: "卷一的事", chapters: [{ id: "a", title: "甲章", summary: "甲章的事" }] },
+        { id: "v2", title: "第二卷", summary: " ", chapters: [{ id: "b", title: "乙章", summary: "乙章的事" }] },
+      ],
+      earlierChapters: [{ id: "c", title: "丙章", summary: "丙章的事" }],
+    });
+    const sent = [assemble(from, { action: "chapter" }, model()).system.join("\n"), helperPrompt("outline", from, { instruction: "想法" }).system.join("\n"), helperPrompt("check", from, {}).system.join("\n")];
+    for (const text of sent) {
+      expect([...text.matchAll(/(卷一|甲章|乙章|丙章)的事/g)].map((m) => m[1])).toEqual(["卷一", "乙章", "丙章"]);
+    }
   });
 
   test("稳定的内容在前，换一章前缀不变", () => {

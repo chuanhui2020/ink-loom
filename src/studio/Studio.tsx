@@ -5,6 +5,7 @@ import { type ChapterBrief, type ChapterMeta, EMPTY_BRIEF, type NovelDetail } fr
 import { type Picks, ContinueButton, SelectionBar } from "../ai/actions";
 import { useBible } from "../ai/data";
 import { DraftLayer } from "../ai/Drafts";
+import { summarizePublished } from "../ai/summaries";
 import { api, ApiFailure, errorText } from "../api";
 import { useAutosave } from "../autosave";
 import { type Command, Palette, useCommands, useShortcut } from "../commands";
@@ -382,6 +383,7 @@ function PublishButton({ novelId, chapter, sync, dirty, slug }: { novelId: strin
       toast(chapter.publishedAt === null ? "已发布，读者可以看到了" : "已更新，读者会看到新内容", {
         action: { label: "去看看", run: () => window.open(`/n/${slug}/${chapter.id}`, "_blank", "noopener") },
       });
+      void summarizePublished(novelId, chapter.id);
     } catch (error) {
       toast(errorText(error), { tone: "error" });
     } finally {

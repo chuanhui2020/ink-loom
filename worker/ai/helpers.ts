@@ -1,18 +1,18 @@
 import type { HelperAction } from "../../shared/types";
-import { tail } from "./context";
+import { earlierSummaries, tail } from "./context";
 import type { ContextSource } from "./context";
 
 /** 辅助动作的提示词。输出短、格式固定，不走正文那套模板 */
 export type HelperPrompt = { system: string[]; user: string; words: number };
 
 const storyContext = (source: ContextSource): string => {
-  const { settings, volume, bible, earlierVolumes, earlierChapters } = source;
+  const { settings, volume, bible } = source;
+  const past = earlierSummaries(source).map((s) => `${s.title}：${s.summary}`).join("\n");
   return [
     settings.outline.trim() && `【全书大纲】\n${settings.outline.trim()}`,
     volume.outline.trim() && `【本卷大纲】\n${volume.outline.trim()}`,
     bible.length && `【设定】\n${bible.map((e) => `${e.name}：${e.content.trim().slice(0, 300)}`).join("\n").slice(0, 12_000)}`,
-    [...earlierVolumes.filter((v) => v.summary.trim()).map((v) => `${v.title}：${v.summary.trim()}`), ...earlierChapters.map((c) => `${c.title}：${c.summary.trim()}`)].length &&
-      `【前情】\n${tail([...earlierVolumes.filter((v) => v.summary.trim()).map((v) => `${v.title}：${v.summary.trim()}`), ...earlierChapters.map((c) => `${c.title}：${c.summary.trim()}`)].join("\n"), 12_000)}`,
+    past && `【前情】\n${tail(past, 12_000)}`,
   ].filter(Boolean).join("\n\n");
 };
 

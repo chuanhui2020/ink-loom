@@ -128,6 +128,8 @@ export const volumes = sqliteTable(
     position: integer("position").notNull(),
     outline: text("outline").notNull().default(""),
     summary: text("summary").notNull().default(""),
+    summaryEdited: integer("summary_edited", { mode: "boolean" }).notNull().default(false),
+    summaryAt: integer("summary_at"),
   },
   (t) => [index("volumes_novel").on(t.novelId, t.position)],
 );
@@ -144,6 +146,8 @@ export const chapters = sqliteTable(
     wordCount: integer("word_count").notNull().default(0),
     summary: text("summary").notNull().default(""),
     summaryVersion: integer("summary_version"),
+    summaryEdited: integer("summary_edited", { mode: "boolean" }).notNull().default(false),
+    summaryAt: integer("summary_at"),
     brief: text("brief", { mode: "json" }).$type<Partial<ChapterBrief>>().notNull().default({}),
     publishedAt: integer("published_at"),
     publishedVersion: integer("published_version"),

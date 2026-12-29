@@ -6,9 +6,9 @@ import { orderedChapters } from "../../data";
 import { runHelper, startJob, useActionModel } from "../../ai/data";
 import { reveal, type Picks } from "../../ai/actions";
 import { ModelPicker, NoModel } from "../../ai/ModelPicker";
-import { summarizeAll } from "../../ai/summaries";
+import { updateSummaries } from "../../ai/summaries";
 import { Button, Field, IconButton, toast, useStored } from "../../ui";
-import { checkBrief, lacksSummary, mentioned, parsePoints } from "../checks";
+import { checkBrief, mentioned, parsePoints, summarized, wantsSummary } from "../checks";
 
 const EXAMPLES = ["例：沈砚冒雨赶到旧宅，发现约他的人不是写信的人", "例：两人对质，得知旧印重新出现", "例：回来时信已经不见了"];
 
@@ -16,7 +16,7 @@ export type BriefEditor = ReturnType<typeof useAutosave<ChapterBrief>>;
 
 /** 本章生成单。作者只写发生什么，提示词由服务端拼 */
 export function BriefTab({ detail, chapter, bible, form, picks, onOpen }: {
-  detail: NovelDetail; chapter: ChapterMeta; bible: BibleEntry[]; form: BriefEditor; picks: Picks; onOpen: (tab: "bible" | "context") => void;
+  detail: NovelDetail; chapter: ChapterMeta; bible: BibleEntry[]; form: BriefEditor; picks: Picks; onOpen: (tab: "bible" | "story" | "context") => void;
 }) {
   const { value: brief, change, flush } = form;
   const novelId = detail.novel.id;
@@ -30,7 +30,8 @@ export function BriefTab({ detail, chapter, bible, form, picks, onOpen }: {
     const all = orderedChapters(detail);
     return all.slice(0, all.findIndex((c) => c.id === chapter.id));
   }, [detail, chapter.id]);
-  const checks = checkBrief({ brief, defaultWords: detail.novel.settings.defaultWords, earlier, bible, caps: model?.caps ?? null, segmented: mode === "segmented" });
+  const volumes = detail.volumes.slice(0, detail.volumes.findIndex((v) => v.id === chapter.volumeId));
+  const checks = checkBrief({ brief, defaultWords: detail.novel.settings.defaultWords, earlier, volumes, bible, caps: model?.caps ?? null, segmented: mode === "segmented" });
   const hasPoints = brief.points.some((p) => p.trim());
 
   const generate = async () => {
@@ -46,9 +47,8 @@ export function BriefTab({ detail, chapter, bible, form, picks, onOpen }: {
     }
   };
   const fill = async () => {
-    const missing = earlier.filter((c) => c.wordCount > 0).slice(0, -1).filter(lacksSummary);
-    setFilling(`正在写 0 / ${missing.length}`);
-    await summarizeAll(novelId, missing, (n) => setFilling(`正在写 ${n} / ${missing.length}`));
+    setFilling("正在写……");
+    await updateSummaries(novelId, summarized(earlier).filter(wantsSummary), volumes.map((v) => v.id), setFilling);
     setFilling(null);
   };
 
@@ -76,7 +76,8 @@ export function BriefTab({ detail, chapter, bible, form, picks, onOpen }: {
           {checks.map((c) => (
             <li key={c.key}>
               {c.text}
-              {c.fix === "summaries" && <button type="button" className="link" disabled={!!filling} onClick={() => void fill()}>{filling ?? "补齐摘要"}</button>}
+              {c.fix === "summaries" && <button type="button" className="link" disabled={!!filling} onClick={() => void fill()}>{filling ?? "更新摘要"}</button>}
+              {c.fix === "story" && <button type="button" className="link" onClick={() => onOpen("story")}>去看看</button>}
               {c.fix === "segmented" && <button type="button" className="link" onClick={() => setMode("segmented")}>改成逐段写</button>}
               {c.fix === "bible" && <button type="button" className="link" onClick={() => onOpen("bible")}>去填写</button>}
             </li>

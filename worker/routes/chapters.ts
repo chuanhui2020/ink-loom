@@ -7,7 +7,7 @@ import {
 } from "../../shared/types";
 import { ApiError, type AppEnv, type Db, getDb, newId, notFound, readBody } from "../lib";
 import { chapterBodies, chapters, chapterSnapshots, novels } from "../schema";
-import { chapterMetaColumns } from "./novels";
+import { chapterMetaColumns, summaryPatch } from "./novels";
 
 /** 约 20 万字。D1 单行上限 2 MB，草稿和发布版在同一行 */
 const BODY_MAX = 300_000;
@@ -85,12 +85,17 @@ export const chapterRoutes = new Hono<AppEnv>()
     );
     const db = getDb(c.env);
     const chapter = await ownChapter(db, c.req.param("id"), c.var.user.id);
+    const summary = summaryPatch(patch.summary, chapter);
     await db
       .update(chapters)
       .set({
         ...patch,
-        // 作者手改过的摘要视为对当前版本有效
-        ...(patch.summary === undefined ? {} : { summaryVersion: patch.summary.trim() ? chapter.version : null }),
+        // 作者交来的摘要视为对当前版本有效
+        ...(summary && {
+          summaryEdited: summary.summaryEdited,
+          summaryVersion: summary.empty ? null : chapter.version,
+          ...(summary.changed ? { summaryAt: summary.empty ? null : Date.now() } : {}),
+        }),
       })
       .where(eq(chapters.id, chapter.id));
     return c.body(null, 204);
