@@ -1,7 +1,7 @@
 import { countProse } from "../../shared/prose";
 import type { ChapterDetail } from "../../shared/types";
 import { api, ApiFailure, errorText } from "../api";
-import { dropDraft, orphanDrafts, putDraft } from "./drafts";
+import { dropChapterDrafts, dropDraft, orphanDrafts, putDraft } from "./drafts";
 
 export type SaveState =
   | { kind: "saved" }
@@ -23,6 +23,7 @@ const RETRY = [3000, 6000, 15_000, 30_000];
  */
 export class ChapterSync {
   state: SaveState = { kind: "saved" };
+  discarded = false;
   private listeners = new Set<() => void>();
   private savedBody: string;
   /** 发出去但没收到回应的内容，服务器可能已经存下了 */
@@ -50,7 +51,13 @@ export class ChapterSync {
 
   /** 保存途中改回原文时，先前的请求仍可能把服务器改成中间稿。 */
   get pending() {
-    return this.dirty || this.pushing !== null || this.state.kind === "conflict";
+    return !this.discarded && (this.dirty || this.pushing !== null || this.state.kind === "conflict");
+  }
+
+  discard() {
+    this.discarded = true;
+    clearTimeout(this.timer);
+    this.localAgain = false;
   }
 
   subscribe = (fn: () => void) => {
@@ -64,7 +71,7 @@ export class ChapterSync {
   }
 
   changed(body: string) {
-    if (body === this.body) return;
+    if (this.discarded || body === this.body) return;
     this.body = body;
     void this.writeLocal();
     // 断线时重试计时器已经在走，不要因为打字而反复重连
@@ -77,9 +84,11 @@ export class ChapterSync {
 
   /** 从本机恢复的内容：和服务器同一个版本就直接接着用，否则让作者选 */
   async recover(body: string, baseVersion: number) {
+    if (this.discarded) return;
     const theirs = { body: this.savedBody, version: this.version };
     this.body = body;
     await putDraft({ chapterId: this.chapterId, body, baseVersion });
+    if (this.discarded) return dropDraft(this.chapterId);
     if (baseVersion === this.version) {
       this.dirtySince = Date.now();
       this.set({ kind: "dirty" });
@@ -102,6 +111,7 @@ export class ChapterSync {
         if (this.dirty || this.state.kind === "conflict") await putDraft({ chapterId: this.chapterId, body: this.body, baseVersion: this.version });
         else await dropDraft(this.chapterId);
       } while (this.localAgain);
+      if (this.discarded) await dropDraft(this.chapterId);
     } catch (error) {
       // 隐私模式或磁盘满时本地存不了，服务器同步仍然有效
       console.warn("local draft failed", error);
@@ -132,7 +142,7 @@ export class ChapterSync {
   }
 
   private async pushOnce() {
-    if (this.state.kind === "conflict") return;
+    if (this.discarded || this.state.kind === "conflict") return;
     if (!this.dirty) {
       this.set({ kind: "saved" });
       return;
@@ -147,8 +157,9 @@ export class ChapterSync {
         // 关页面时请求也能发完；浏览器限制这类请求 64 KB
         keepalive: sent.length * 3 < 60_000,
       });
-      this.accept(body, res.version, res.wordCount);
+      if (!this.discarded) this.accept(body, res.version, res.wordCount);
     } catch (error) {
+      if (this.discarded) return;
       if (error instanceof ApiFailure && error.code === "version_conflict") {
         const theirs = { body: String(error.data.draft), version: Number(error.data.version) };
         // 上次其实存成功了，只是没收到回应：接上版本号继续
@@ -201,6 +212,7 @@ export class ChapterSync {
     const { theirs } = this.state;
     const mine = this.body;
     await api("POST", `/chapters/${this.chapterId}/snapshots`, { reason: "conflict", body: keep === "mine" ? theirs.body : mine });
+    if (this.discarded) return;
     this.version = theirs.version;
     this.savedBody = theirs.body;
     this.attempted.clear();
@@ -215,6 +227,20 @@ export class ChapterSync {
 /** 这个标签页里打开过的章节。没同步完的留在这里，切回来时接着用 */
 const open = new Map<string, ChapterSync>();
 const opening = new Map<string, Promise<ChapterSync>>();
+
+/** 必须在服务端删除成功后调用。离开写作台时的 flush 和迟到的保存响应都不能再补写。 */
+export function discardChapters(ids: ReadonlySet<string>) {
+  const discard = (sync: ChapterSync) => {
+    sync.discard();
+    open.delete(sync.chapterId);
+  };
+  for (const id of ids) {
+    const sync = open.get(id);
+    if (sync) discard(sync);
+    void opening.get(id)?.then(discard, () => {});
+  }
+  void dropChapterDrafts(ids).catch((error) => console.warn("local draft cleanup failed", error));
+}
 
 type Load = () => Promise<ChapterDetail>;
 type OnSaved = (chapterId: string, body: string, version: number, wordCount: number) => void;

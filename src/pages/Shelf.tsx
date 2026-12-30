@@ -2,14 +2,16 @@ import { type FormEvent, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, errorText } from "../api";
 import { queryClient, useNovels } from "../data";
+import { DeleteNovelDialog } from "./DeleteNovelDialog";
 import { ImportDialog } from "./ImportDialog";
 import { Shell } from "./Shell";
-import { Button, Dialog, Field, formatTime, formatWords } from "../ui";
+import { Button, Dialog, Field, formatTime, formatWords, Icon } from "../ui";
 
 export function Shelf() {
   const novels = useNovels();
   const [creating, setCreating] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [deleting, setDeleting] = useState<string | null>(null);
   useEffect(() => {
     document.title = "我的作品 - InkLoom";
   }, []);
@@ -44,12 +46,16 @@ export function Shelf() {
                 <time dateTime={new Date(n.updatedAt).toISOString()}>{formatTime(n.updatedAt)}</time>
                 {n.blockedAt && <p className="blocked">已被管理员撤下，读者看不到，恢复前不能发布</p>}
               </Link>
+              <Button kind="danger" aria-label={`删除《${n.title}》`} aria-haspopup="dialog" onClick={() => setDeleting(n.id)}>
+                <Icon name="trash" />删除
+              </Button>
             </li>
           ))}
         </ul>
       )}
       {importing && <ImportDialog onClose={() => setImporting(false)} />}
       {creating && <CreateNovel onClose={() => setCreating(false)} />}
+      {deleting && <DeleteNovelDialog novelId={deleting} onClose={() => setDeleting(null)} />}
     </Shell>
   );
 }

@@ -57,6 +57,8 @@ export const DEFAULT_SETTINGS: NovelSettings = {
   disabledConstraints: [],
 };
 
+export const fullSettings = (stored: Partial<NovelSettings>): NovelSettings => ({ ...DEFAULT_SETTINGS, ...stored });
+
 export const WORDS_MIN = 500;
 export const WORDS_MAX = 10000;
 export const EXTRA_MAX = 500;
@@ -77,6 +79,8 @@ export type NovelListItem = {
   /** 被管理员撤下的时间 */
   blockedAt: number | null;
 };
+
+export type NovelDeletePreview = Pick<NovelListItem, "title" | "slug" | "publishedCount"> & { chapterIds: string[] };
 
 export type Novel = {
   id: string;

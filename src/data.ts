@@ -23,6 +23,24 @@ export function refreshNovel(id: string) {
   return queryClient.invalidateQueries({ queryKey: ["novel", id] });
 }
 
+export function forgetNovel(novelId: string, chapterIds: ReadonlySet<string>) {
+  const byNovel = ["novel", "story", "bible", "jobs", "manifest-history", "context-usage"];
+  const byChapter = ["chapter", "pending", "snapshots", "context", "context-body"];
+  queryClient.removeQueries({ predicate: ({ queryKey: [key, id] }) =>
+    typeof key === "string" && typeof id === "string" &&
+    ((byNovel.includes(key) && id === novelId) || (byChapter.includes(key) && chapterIds.has(id))),
+  });
+  queryClient.setQueryData<NovelListItem[]>(["novels"], (list) => list?.filter((item) => item.id !== novelId));
+  void queryClient.invalidateQueries({ queryKey: ["novels"] });
+  try {
+    localStorage.removeItem(`last:${novelId}`);
+    for (const key of Object.keys(localStorage)) {
+      const [kind, id] = key.split(":");
+      if ((kind === "cursor" || kind === "picks") && id && chapterIds.has(id)) localStorage.removeItem(key);
+    }
+  } catch { /* 浏览器禁用本地存储时也能删除作品 */ }
+}
+
 export const chapterKey = (id: string) => ["chapter", id];
 export const loadChapter = (id: string) => api<ChapterDetail>("GET", `/chapters/${id}`);
 export const useChapter = (id: string) => useQuery({ queryKey: chapterKey(id), queryFn: () => loadChapter(id), staleTime: Infinity });

@@ -1,5 +1,5 @@
 import {
-  type ButtonHTMLAttributes, type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore,
+  type ButtonHTMLAttributes, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
 } from "react";
 import { unsaved } from "./unsaved";
 
@@ -87,7 +87,8 @@ export function Dialog({ title, onClose, children, wide, dismissable = true, gua
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  useEffect(() => {
+  // 在节点移除前 close，让浏览器把焦点还给打开对话框的按钮。
+  useLayoutEffect(() => {
     const el = ref.current!;
     if (!el.open) el.showModal();
     // 内容先于对话框出现，autoFocus 那时还不起作用，浏览器会去选关闭按钮；改成搜索框或第一个没填的必填项

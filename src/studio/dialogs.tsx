@@ -7,9 +7,9 @@ import { CONSTRAINTS } from "../../shared/templates";
 import { type ConstraintKey, type Novel, type NovelSettings, type SnapshotMeta, type SnapshotReason, WORDS_MAX, WORDS_MIN } from "../../shared/types";
 import { api, errorText } from "../api";
 import { queryClient, refreshNovel } from "../data";
-import { discardBookFields } from "../autosave";
 import { docToProse, proseToJson } from "../editor/doc";
 import type { ChapterSync } from "../editor/sync";
+import { DeleteNovelDialog } from "../pages/DeleteNovelDialog";
 import { ImportDialog } from "../pages/ImportDialog";
 import { Button, Dialog, Field, formatTime, formatWords, toast } from "../ui";
 
@@ -223,18 +223,9 @@ function InfoForm({ novel, onSaved, onCancel }: FormProps) {
     }
   };
   const [importing, setImporting] = useState(false);
-  const remove = async () => {
-    if (prompt(`删除后所有章节、设定和历史版本都无法恢复。\n要继续，请输入作品名：${novel.title}`)?.trim() !== novel.title) return;
-    try {
-      await api("DELETE", `/novels/${novel.id}`);
-      discardBookFields(novel.id);
-      void queryClient.invalidateQueries({ queryKey: ["novels"] });
-      void navigate("/studio", { replace: true });
-    } catch (err) {
-      setError(errorText(err));
-    }
-  };
+  const [deleting, setDeleting] = useState(false);
   return (
+    <>
       <form onSubmit={submit}>
         <Field label="作品名">{(id) => <input id={id} name="title" required maxLength={100} defaultValue={novel.title} />}</Field>
         <Field label="简介" hint="读者在作品页会看到">{(id) => <textarea id={id} name="intro" rows={6} maxLength={5000} defaultValue={novel.intro} />}</Field>
@@ -250,14 +241,18 @@ function InfoForm({ novel, onSaved, onCancel }: FormProps) {
           </div>
           <p className="hint">导出的是草稿，包括没发布的章节。</p>
         </div>
-        {importing && <ImportDialog novelId={novel.id} onClose={() => setImporting(false)} />}
         {error && <p className="field-error" role="alert">{error}</p>}
         <div className="dialog-actions">
-          <Button kind="danger" onClick={() => void remove()}>删除作品</Button>
+          <Button kind="danger" disabled={busy} aria-haspopup="dialog" onClick={() => setDeleting(true)}>删除作品</Button>
           <span className="spacer" />
           <Button onClick={onCancel}>取消</Button>
           <Button type="submit" kind="primary" busy={busy}>保存</Button>
         </div>
       </form>
+      {importing && <ImportDialog novelId={novel.id} onClose={() => setImporting(false)} />}
+      {deleting && (
+        <DeleteNovelDialog novelId={novel.id} onClose={() => setDeleting(false)} onDeleted={() => void navigate("/studio", { replace: true })} />
+      )}
+    </>
   );
 }

@@ -120,6 +120,17 @@ describe.concurrent("生成任务", () => {
     expect((await job(created.id)).disposition).toBe("discarded");
   });
 
+  test("删除作品确认失败时不打断生成，删除成功后停掉对应任务", async ({ expect }) => {
+    const { author, novelId, model, generate } = tools(await Kit.create());
+    const created = await generate({ action: "chapter", modelId: await model("fake-hang") });
+    const remove = (title: string) => author.raw("DELETE", `/novels/${novelId}`, { title, chapterCount: 1, publishedCount: 0 });
+    expect((await remove("别的书")).status).toBe(409);
+    expect(await stub(created.id).status()).toBe("running");
+    expect((await remove("长夜行")).status).toBe(204);
+    await expect.poll(() => stub(created.id).status()).toBe("cancelled");
+    expect((await author.raw("GET", `/jobs/${created.id}`)).status).toBe(404);
+  });
+
   test("停止后保留已写的文字", async ({ expect }) => {
     const { author, model, generate, job, follow } = tools(await Kit.create());
     const created = await generate({ action: "chapter", modelId: await model("fake-hang") });

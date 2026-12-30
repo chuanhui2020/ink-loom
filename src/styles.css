@@ -94,11 +94,13 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); ou
 .dialog-body { padding: 20px 24px 24px; }
 .dialog-body > header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .dialog-body h2 { font-size: 18px; }
+.dialog-body :is(h2, .hint) { overflow-wrap: anywhere; }
 .dialog-actions { display: flex; align-items: center; gap: 8px; justify-content: flex-end; margin-top: 18px; }
 
 .toasts { position: fixed; z-index: 100; left: 12px; right: 12px; top: calc(var(--bar) + 10px); display: grid; gap: 8px; justify-items: center; pointer-events: none; }
 .toast { display: flex; gap: 14px; align-items: center; max-width: min(520px, 100%); padding: 10px 16px; border-radius: 8px; background: var(--ink); color: var(--sheet); box-shadow: var(--shadow); pointer-events: auto; animation: rise .18s ease-out; }
 .toast.error { background: var(--danger); }
+.toast span { overflow-wrap: anywhere; }
 .toast button { padding: 0; border: 0; background: none; color: inherit; font-weight: 650; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
 @keyframes rise { from { opacity: 0; transform: translateY(-6px); } }
 
@@ -149,15 +151,22 @@ input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); ou
 
 /* 作品列表 */
 .works, .people, .authors { border: 1px solid var(--line); border-radius: 10px; background: var(--sheet); }
+.works li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .works li + li { border-top: 1px solid var(--line); }
+.works .btn { margin: 0 10px 0 4px; min-height: 44px; padding: 0 10px; }
 .works a { display: grid; grid-template-columns: minmax(0, 1fr) 84px 104px 116px 116px; align-items: center; gap: 4px 12px; min-height: 76px; padding: 14px 24px; color: var(--soft); font-variant-numeric: tabular-nums; text-decoration: none; transition: background-color .15s; }
-.works li:first-child a { border-radius: 9px 9px 0 0; }
-.works li:last-child a { border-radius: 0 0 9px 9px; }
-.works li:only-child a { border-radius: 9px; }
+.works li:first-child a { border-top-left-radius: 9px; }
+.works li:last-child a { border-bottom-left-radius: 9px; }
 .works a:hover { background: var(--hover); }
 .works h2 { color: var(--ink); font: 650 20px/1.4 var(--serif); overflow-wrap: anywhere; }
 .works a > :is(span, time) { text-align: right; }
 .works .blocked { grid-column: 1 / -1; font-size: 13px; }
+.delete-novel { overflow-wrap: anywhere; }
+.delete-title { font: 650 20px/1.5 var(--serif); }
+.delete-title bdi { white-space: pre-wrap; user-select: all; }
+.delete-warning { margin: 16px 0; padding: 12px 14px; border-radius: 6px; background: var(--danger-wash); color: var(--danger); text-wrap: pretty; }
+.delete-novel .btn.danger { background: var(--danger); color: var(--sheet); }
+.delete-novel .btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 86%, var(--ink)); }
 .empty { display: grid; gap: 16px; justify-items: start; padding: 32px; border: 1px dashed var(--line); border-radius: 10px; }
 
 /* 工作台 */
@@ -524,10 +533,10 @@ kbd { padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px; backg
   .sitenav a { flex: none; padding: 0 12px; }
   .sitenav a[aria-current="page"]::after { left: 12px; right: 12px; bottom: 0; }
   .page { padding: 24px 16px 64px; }
+  .dialog:has(> .dialog-body > .delete-novel) { max-height: calc(100dvh - 24px); }
+  .dialog-body:has(> .delete-novel) { padding: 12px 16px 16px; }
+  .delete-title { font-size: 18px; }
 
-  .works a { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 14px 16px; font-size: 13px; }
-  .works h2, .works .blocked { flex: 1 0 100%; }
-  .works h2 { font-size: 19px; }
   .provider { padding-inline: 16px; }
   .provider header { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0 8px; }
   .provider header > .spacer { display: none; }
@@ -538,6 +547,10 @@ kbd { padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px; backg
   .defaults :is(th, td):nth-child(4) { display: none; }
 }
 @media (max-width: 800px) {
+  .works a { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 14px 8px 14px 16px; font-size: 13px; }
+  .works h2, .works .blocked { flex: 1 0 100%; }
+  .works h2 { font-size: 19px; }
+  .works .btn { padding: 0 6px; margin-right: 6px; }
   .sections { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   .sections > nav { position: static; display: flex; gap: 6px; overflow: auto hidden; margin: 0 -16px; padding: 2px 16px; }
   .sections > nav a { flex: none; border: 1px solid var(--line); border-radius: 999px; padding: 0 16px; background: var(--sheet); }

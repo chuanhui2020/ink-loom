@@ -1,7 +1,6 @@
 import { and, asc, desc, eq, gt, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
-import { type AuthorSettings, DEFAULT_AUTHOR_SETTINGS, EMPTY_BRIEF, pausedSummary } from "../../shared/types";
+import { type AuthorSettings, DEFAULT_AUTHOR_SETTINGS, EMPTY_BRIEF, fullSettings, pausedSummary } from "../../shared/types";
 import { ApiError, type Db, notFound } from "../lib";
-import { fullSettings } from "../routes/novels";
 import { authorSettings, bibleEntries, chapterBodies, chapters, chapterStory, novels, volumes } from "../schema";
 import type { ContextSource } from "./context";
 import { storyAt, type StoryRow } from "./story";

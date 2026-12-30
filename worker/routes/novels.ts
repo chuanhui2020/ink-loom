@@ -4,13 +4,14 @@ import { z } from "zod";
 import { bookToMarkdown, bookToText } from "../../shared/book";
 import { countProse } from "../../shared/prose";
 import {
-  CONSTRAINT_KEYS, DEFAULT_SETTINGS, type ChapterMeta, type Novel, type NovelDetail, type NovelListItem,
-  type NovelSettings, type Volume, WORDS_MAX, WORDS_MIN,
+  CONSTRAINT_KEYS, fullSettings, type ChapterMeta, type Novel, type NovelDeletePreview, type NovelDetail, type NovelListItem,
+  type Volume, WORDS_MAX, WORDS_MIN,
 } from "../../shared/types";
 import { ApiError, type AppEnv, type Db, getDb, newId, notFound, readBody } from "../lib";
 import { sameChapterSummaries } from "../jobs/summary";
-import { chapterBodies, chapters, novels, volumes } from "../schema";
+import { chapterBodies, chapters, generationJobs, novels, volumes } from "../schema";
 import { materialPatch } from "./materials";
+import { jobStub } from "./models";
 
 const Title = z.string().trim().min(1, "标题不能为空").max(100, "标题太长");
 
@@ -37,8 +38,6 @@ const NovelPatch = z.object({
     .optional(),
   settings: SettingsPatch.optional(),
 });
-
-export const fullSettings = (stored: Partial<NovelSettings>): NovelSettings => ({ ...DEFAULT_SETTINGS, ...stored });
 
 const volumeColumns = {
   id: volumes.id, title: volumes.title, position: volumes.position, outline: volumes.outline,
@@ -165,6 +164,15 @@ export const novelRoutes = new Hono<AppEnv>()
   .get("/novels/:id", async (c) => {
     const db = getDb(c.env);
     const novel = await ownNovel(db, c.req.param("id"), c.var.user.id);
+    // 删除前只核对目录和发布状态，不需要下载全书的摘要、大纲和生成单。
+    if (c.req.query("view") === "delete") {
+      const rows = await db.select({ id: chapters.id, publishedAt: chapters.publishedAt })
+        .from(chapters).where(eq(chapters.novelId, novel.id));
+      return c.json({
+        title: novel.title, slug: novel.slug, chapterIds: rows.map((row) => row.id),
+        publishedCount: rows.filter((row) => row.publishedAt !== null).length,
+      } satisfies NovelDeletePreview);
+    }
     const [vols, chaps] = await db.batch([
       db
         .select(volumeColumns)
@@ -194,7 +202,21 @@ export const novelRoutes = new Hono<AppEnv>()
   .delete("/novels/:id", async (c) => {
     const db = getDb(c.env);
     const novel = await ownNovel(db, c.req.param("id"), c.var.user.id);
-    await db.delete(novels).where(eq(novels.id, novel.id));
+    const { title, chapterCount, publishedCount } = await readBody(c, z.object({
+      title: Title, chapterCount: z.number().int().nonnegative(), publishedCount: z.number().int().nonnegative(),
+    }));
+    // 把弹窗里核对过的内容放进删除条件，避免别处刚改名、加章或发布时误删。
+    const [running, deleted] = await db.batch([
+      db.select({ id: generationJobs.id, model: generationJobs.model }).from(generationJobs)
+        .where(and(eq(generationJobs.novelId, novel.id), eq(generationJobs.status, "running"))),
+      db.delete(novels).where(and(
+        eq(novels.id, novel.id), eq(novels.authorId, c.var.user.id), eq(novels.title, title),
+        sql`(select count(*) from ${chapters} where ${chapters.novelId} = ${novel.id}) = ${chapterCount}`,
+        sql`(select count(${chapters.publishedAt}) from ${chapters} where ${chapters.novelId} = ${novel.id}) = ${publishedCount}`,
+      )),
+    ]);
+    if (!deleted.meta.changes) throw new ApiError(409, "novel_changed", "作品名、章节数或发布状态有变化，请重新核对后再删除");
+    await Promise.allSettled(running.map((job) => jobStub(c.env, job.model.region, job.id).cancel()));
     return c.body(null, 204);
   })
   .put("/novels/:id/order", async (c) => {

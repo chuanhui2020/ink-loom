@@ -1,4 +1,4 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { describe, expect, it, test } from "vitest";
 import type { SnapshotMeta } from "../../shared/types";
 import { Author, newInvite, request } from "./helpers";
@@ -153,6 +153,65 @@ describe("目录", () => {
       other.raw("DELETE", `/chapters/${chapterId}`),
     ]);
     expect(attempts.map((r) => r.status)).toEqual(Array(9).fill(404));
+  });
+});
+
+describe("删除作品", () => {
+  it("缺少确认、书名不对或弹窗打开后目录和发布状态有变化时保留原书", async () => {
+    const author = await Author.create();
+    const { id, chapterId } = await author.novel("春潮");
+    const path = `/novels/${id}`;
+    const confirmed = { title: "春潮", chapterCount: 1, publishedCount: 0 };
+    expect((await author.raw("DELETE", path)).status).toBe(400);
+    expect((await author.raw("DELETE", path, { ...confirmed, title: "秋水" })).status).toBe(409);
+    const other = await Author.create();
+    expect((await other.raw("GET", `${path}?view=delete`)).status).toBe(404);
+    expect((await other.raw("DELETE", path, confirmed)).status).toBe(404);
+    const { version } = await author.write(chapterId, "潮生。");
+    await author.call("POST", `/chapters/${chapterId}/publish`, { version });
+    expect(await author.call("GET", `${path}?view=delete`)).toEqual({
+      title: "春潮", slug: expect.any(String), chapterIds: [chapterId], publishedCount: 1,
+    });
+    expect((await author.raw("DELETE", path, confirmed)).status).toBe(409);
+    const volume = (await author.detail(id)).volumes[0]!;
+    await author.call("POST", `/volumes/${volume.id}/chapters`, { title: "第二章" });
+    expect((await author.raw("DELETE", path, { ...confirmed, publishedCount: 1 })).status).toBe(409);
+    expect((await author.detail(id)).chapters).toHaveLength(2);
+    expect((await author.chapter(chapterId)).draft).toBe("潮生。");
+  });
+
+  it("仅删除指定作品及其章节、设定和历史版本，读者旧地址失效，同名作品不受影响", async () => {
+    const author = await Author.create();
+    const title = "同名作品";
+    const { id, chapterId } = await author.novel(title);
+    const keep = await author.novel(title);
+    await author.write(keep.chapterId, "留下。");
+    const { slug } = (await author.detail(id)).novel;
+    const { version } = await author.write(chapterId, "旧稿。");
+    await author.call("POST", `/chapters/${chapterId}/publish`, { version });
+    await author.call("POST", `/novels/${id}/bible`, { kind: "character", name: "阿南", aliases: [], content: "主角", pinned: false });
+    expect((await request(`/n/${slug}/${chapterId}`)).status).toBe(200);
+    const remove = () => author.raw("DELETE", `/novels/${id}`, { title, chapterCount: 1, publishedCount: 1 });
+    expect((await remove()).status).toBe(204);
+    expect((await remove()).status).toBe(404);
+    expect((await request(`/n/${slug}`)).status).toBe(404);
+    expect((await request(`/n/${slug}/${chapterId}`)).status).toBe(404);
+    expect(await (await request("/n")).text()).not.toContain(`/n/${slug}`);
+    for (const table of ["volumes", "chapters", "bible_entries"]) {
+      expect(await env.DB.prepare(`select 1 from ${table} where novel_id = ?`).bind(id).first()).toBeNull();
+    }
+    for (const table of ["chapter_bodies", "chapter_snapshots"]) {
+      expect(await env.DB.prepare(`select 1 from ${table} where chapter_id = ?`).bind(chapterId).first()).toBeNull();
+    }
+    expect(await author.call("GET", "/novels")).toMatchObject([{ id: keep.id }]);
+    expect((await author.chapter(keep.chapterId)).draft).toBe("留下。");
+  });
+
+  it("可以删除没有章节的空作品", async () => {
+    const author = await Author.create();
+    const { id } = await author.call<{ id: string }>("POST", "/novels", { title: "空书", empty: true });
+    await author.call("DELETE", `/novels/${id}`, { title: "空书", chapterCount: 0, publishedCount: 0 });
+    expect(await author.call("GET", "/novels")).toEqual([]);
   });
 });
 

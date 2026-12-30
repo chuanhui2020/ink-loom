@@ -66,6 +66,7 @@ export function ProseEditor({ sync, scroller, onEditor }: {
     editor.view.focus();
 
     const remember = () => {
+      if (sync.discarded) return;
       try {
         localStorage.setItem(cursorKey(sync.chapterId), JSON.stringify({ at: editor.state.selection.to, scroll: scroller.current?.scrollTop ?? 0 } satisfies Saved));
       } catch { /* 记不住光标不影响写作 */ }

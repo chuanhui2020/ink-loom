@@ -35,6 +35,14 @@ export async function dropDraft(chapterId: string, tabId = TAB_ID): Promise<void
   await (await db).delete("drafts", [chapterId, tabId]);
 }
 
+/** 整部作品已确认删除，只清理这些章节在本机留下的草稿。 */
+export async function dropChapterDrafts(ids: ReadonlySet<string>) {
+  const tx = (await db).transaction("drafts", "readwrite");
+  const keys = await tx.store.getAllKeys();
+  await Promise.all(keys.filter(([id]) => ids.has(id)).map((key) => tx.store.delete(key)));
+  await tx.done;
+}
+
 /** 已经关掉的标签页留下的改动，新的在前 */
 export async function orphanDrafts(chapterId: string): Promise<LocalDraft[]> {
   const [all, locks] = await Promise.all([(await db).getAllFromIndex("drafts", "chapter", chapterId), navigator.locks.query()]);

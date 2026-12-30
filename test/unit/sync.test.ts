@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { ChapterDetail } from "../../shared/types";
 
 vi.mock("../../src/editor/drafts", () => ({
-  putDraft: async () => {}, dropDraft: async () => {}, orphanDrafts: async () => [],
+  putDraft: async () => {}, dropDraft: async () => {}, dropChapterDrafts: vi.fn(async () => {}), orphanDrafts: async () => [],
 }));
 
 beforeEach(() => {
@@ -43,6 +43,40 @@ test("切章时正文已改回原文，预览仍等在途请求和补写完成�
   await vi.runAllTimersAsync();
   expect(writes).toEqual([{ body: "中间稿", baseVersion: 1 }, { body: "原文", baseVersion: 2 }]);
   expect(sync.version).toBe(3);
+  expect(pendingChapters()).toEqual([]);
+});
+
+test("删除作品会停止对应章节的重试和在途回写，其他作品仍正常同步", async () => {
+  const { discardChapters, openChapter, pendingChapters } = await import("../../src/editor/sync");
+  const { dropChapterDrafts } = await import("../../src/editor/drafts");
+  const load = async () => ({ draft: "", chapter: { version: 1 } }) as ChapterDetail;
+  const saved = vi.fn();
+  const otherSaved = vi.fn();
+  const inFlight = await openChapter("sending", load, saved);
+  const waiting = await openChapter("waiting", load, saved);
+  const other = await openChapter("keep", load, otherSaved);
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const write = vi.fn(async (url: string) => {
+    if (url.includes("sending")) await blocked;
+    return Response.json({ version: 2, wordCount: 2 });
+  });
+  vi.stubGlobal("fetch", write);
+  inFlight.changed("一章");
+  const flush = inFlight.flush();
+  waiting.changed("二章");
+  other.changed("留存");
+  const ids = new Set(["sending", "waiting"]);
+  discardChapters(ids);
+  expect(dropChapterDrafts).toHaveBeenCalledWith(ids);
+  expect(pendingChapters()).toEqual([other]);
+  release();
+  await flush;
+  await waiting.flush();
+  await vi.runAllTimersAsync();
+  expect(saved).not.toHaveBeenCalled();
+  expect(otherSaved).toHaveBeenCalledOnce();
+  expect(write.mock.calls.map(([path]) => path)).toEqual(["/api/chapters/sending/body", "/api/chapters/keep/body"]);
   expect(pendingChapters()).toEqual([]);
 });
 
