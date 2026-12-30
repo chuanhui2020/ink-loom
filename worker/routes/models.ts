@@ -2,7 +2,7 @@ import { and, asc, desc, eq, gte, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
-  type ActionDefault, type AuthorSettings, DEFAULT_LIMITS, EFFORTS, HELPER_ACTIONS, type Limits, type ModelOption, PROSE_ACTIONS, type Region,
+  type ActionDefault, DEFAULT_LIMITS, EFFORTS, HELPER_ACTIONS, type Limits, type ModelOption, PROSE_ACTIONS, type Region,
 } from "../../shared/types";
 import { loadAuthorSettings } from "../ai/gather";
 import type { ModelSnapshot } from "../ai/types";
@@ -81,12 +81,19 @@ export const modelRoutes = new Hono<AppEnv>()
   .patch("/author-settings", async (c) => {
     const patch = await readBody(
       c,
-      z.object({ contextBudget: z.number().int().min(4000).max(1_000_000), templates: z.partialRecord(z.enum(PROSE_ACTIONS), z.string().max(8000)) }).partial(),
+      z.object({
+        contextBudget: z.number().int().min(4000).max(1_000_000),
+        recentChapters: z.number().int().min(1).max(10),
+        templates: z.partialRecord(z.enum(PROSE_ACTIONS), z.string().max(8000)),
+      }).partial(),
     );
     const db = getDb(c.env);
-    const next: AuthorSettings = { ...(await loadAuthorSettings(db, c.var.user.id)), ...patch };
-    await db.insert(authorSettings).values({ authorId: c.var.user.id, settings: next }).onConflictDoUpdate({ target: authorSettings.authorId, set: { settings: next } });
-    return c.json(next);
+    // 相邻字段失焦时可能同时保存。让数据库只合并各自修改的字段，保留其他动作的模板。
+    const authorId = c.var.user.id;
+    await db.insert(authorSettings).values({ authorId, settings: patch }).onConflictDoUpdate({
+      target: authorSettings.authorId, set: { settings: sql`json_patch(${authorSettings.settings}, excluded.settings)` },
+    });
+    return c.json(await loadAuthorSettings(db, authorId));
   })
   .get("/usage", async (c) => {
     const db = getDb(c.env);

@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { expect } from "vitest";
-import type { Job, JobEvent, Provider } from "../../shared/types";
+import type { Job, JobDetail, JobEvent, Provider } from "../../shared/types";
 import { admin, Author } from "./helpers";
 
 export const price = { input: 1, output: 10, cacheRead: 0, cacheWrite: 0 };
@@ -30,7 +30,7 @@ export class Kit {
     return (await boss.call<Provider[]>("GET", "/admin/providers")).find((p) => p.id === id)!.models[0]!.id;
   }
   generate = (body: Record<string, unknown>) => this.author.call<Job>("POST", `/chapters/${this.chapterId}/generate`, body);
-  job = (id: string) => this.author.call<Job>("GET", `/jobs/${id}`);
+  job = (id: string) => this.author.call<JobDetail>("GET", `/jobs/${id}`);
   /** 假模型收到过的请求 */
   seen = async () => (await (await fetch(`http://model.test/seen?key=${this.key}`)).json()) as { body: { messages: { role: string; content: string }[]; [k: string]: unknown } }[];
 

@@ -1,6 +1,6 @@
 import type { Editor } from "@tiptap/core";
 import { EditorContent, useEditor } from "@tiptap/react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { countWords } from "../../shared/prose";
 import { cleanPastedHtml, docToProse, extensions, plainToSlice, proseToJson } from "./doc";
 import { DraftSpots } from "../ai/placement";
@@ -37,10 +37,12 @@ export function ProseEditor({ sync, scroller, onEditor }: {
 }) {
   const handler = useRef(onEditor);
   handler.current = onEditor;
+  // 只在按章节或冲突处理结果重建编辑器时解析整章。保存状态和面板更新不需要重新解析。
+  const [initial] = useState(() => proseToJson(sync.body));
 
   const editor = useEditor({
     extensions: withDrafts,
-    content: proseToJson(sync.body),
+    content: initial,
     shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { class: "prose", "aria-label": "正文", spellcheck: "false" },

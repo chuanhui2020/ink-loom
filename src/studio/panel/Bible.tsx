@@ -28,6 +28,7 @@ export function BibleTab({ novelId, entries }: { novelId: string; entries: Bible
     unsaved.delete(editingNow);
     setEditing(null);
     void queryClient.invalidateQueries({ queryKey: ["bible", novelId] });
+    void queryClient.invalidateQueries({ queryKey: ["story", novelId] });
     void queryClient.invalidateQueries({ queryKey: ["context"] });
   };
   if (editing) return <EntryForm novelId={novelId} entry={typeof editing === "string" ? null : editing} kind={typeof editing === "string" ? editing : editing.kind} onDone={close} />;
@@ -35,7 +36,7 @@ export function BibleTab({ novelId, entries }: { novelId: string; entries: Bible
   const shown = entries.filter((e) => !filter.trim() || [e.name, ...e.aliases, e.content].some((t) => t.includes(filter.trim())));
   return (
     <div className="tab-body">
-      <p className="hint">写到条目的名字或别名时，它的内容会自动带给模型。钉住的每次都带。</p>
+      <p className="hint">写到条目的名字或别名时，会自动匹配设定。钉住的条目会优先带上。</p>
       {entries.length > 8 && <input type="search" aria-label="搜索设定" placeholder="搜索设定" value={filter} onChange={(e) => setFilter(e.target.value)} />}
       {KINDS.map(({ kind, label }) => (
         <section key={kind} className="entries">
@@ -47,7 +48,7 @@ export function BibleTab({ novelId, entries }: { novelId: string; entries: Bible
             {shown.filter((e) => e.kind === kind).map((e) => (
               <li key={e.id}>
                 <button type="button" onClick={() => open(e)}>
-                  <b>{e.name}{e.pinned && <span className="pinned" title="每次都带"><Icon name="pin" /></span>}</b>
+                  <b>{e.name}{e.pinned && <span className="pinned" title="优先带上"><Icon name="pin" /></span>}</b>
                   <span>{e.content.trim() || "还没有内容"}</span>
                 </button>
               </li>
@@ -103,7 +104,7 @@ function EntryForm({ novelId, entry, kind, onDone }: { novelId: string; entry: B
       <Field label="名称">{(id) => <input id={id} name="name" required maxLength={60} autoFocus={!kept} defaultValue={kept?.name ?? entry?.name} />}</Field>
       <Field label="别名" hint="正文里会用到的其他叫法，用顿号隔开">{(id) => <input id={id} name="aliases" placeholder="例：老陆、陆掌柜" defaultValue={kept?.aliases ?? entry?.aliases.join("、")} />}</Field>
       <Field label="内容" hint={info.hint}>{(id) => <textarea id={id} name="content" rows={12} maxLength={8000} defaultValue={kept?.content ?? entry?.content} />}</Field>
-      <label className="check"><input type="checkbox" name="pinned" defaultChecked={kept?.pinned ?? entry?.pinned} />钉住，每次生成都带上</label>
+      <label className="check"><input type="checkbox" name="pinned" defaultChecked={kept?.pinned ?? entry?.pinned} />钉住，每次生成优先带上</label>
       {error && <p className="field-error" role="alert">{error}</p>}
       <div className="dialog-actions">
         {entry && (

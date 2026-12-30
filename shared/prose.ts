@@ -33,9 +33,17 @@ export function parseProse(source: string): Block[] {
   return blocks;
 }
 
-type Token = { kind: "text"; text: string } | { kind: "stars"; bold: boolean; italic: boolean };
+type Token = { kind: "text"; text: string } | { kind: "stars"; at: number; bold: boolean; italic: boolean };
 
-function parseInline(line: string): Run[] {
+/** 把段内的源码位置换成可见文字位置。只有看完整段，才能判定星号是否配对。 */
+export function plainLineAt(line: string, at: number) {
+  if (HR_LINE.test(line)) return { text: "", boundary: 0 };
+  const cut = { at, visible: at };
+  const text = parseInline(line, cut).map((r) => r.text).join("");
+  return { text, boundary: cut.visible };
+}
+
+function parseInline(line: string, cut?: { at: number; visible: number }): Run[] {
   const tokens: Token[] = [];
   let text = "";
   const flush = () => {
@@ -45,6 +53,7 @@ function parseInline(line: string): Run[] {
   for (let i = 0; i < line.length; ) {
     const ch = line[i]!;
     if (ch === "\\" && i + 1 < line.length && /[!-/:-@[-`{-~]/.test(line[i + 1]!)) {
+      if (cut && i < cut.at) cut.visible--;
       text += line[i + 1];
       i += 2;
     } else if (ch === "*") {
@@ -52,7 +61,7 @@ function parseInline(line: string): Run[] {
       while (line[i + n] === "*") n++;
       if (n <= 3) {
         flush();
-        tokens.push({ kind: "stars", bold: n >= 2, italic: n !== 2 });
+        tokens.push({ kind: "stars", at: i, bold: n >= 2, italic: n !== 2 });
       } else {
         text += "*".repeat(n);
       }
@@ -85,6 +94,10 @@ function parseInline(line: string): Run[] {
     if (token.kind === "text") {
       push(token.text);
     } else {
+      if (cut && token.at < cut.at) {
+        const marks = (token.bold ? 2 : 0) + (token.italic ? 1 : 0);
+        cut.visible -= Math.min(marks, cut.at - token.at);
+      }
       push(literal.get(token) ?? "");
       if (token.bold) bold = !bold;
       if (token.italic) italic = !italic;

@@ -1,16 +1,23 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { cleanModelProse, countProse } from "../../shared/prose";
 import { addUsage, costMicros, estimateTokens, ZERO_USAGE } from "../../shared/tokens";
-import type { Action, JobEvent, JobPhase, JobStatus, ProbeOrigin, ProbeResult, Usage } from "../../shared/types";
+import type { Action, JobEvent, JobPhase, JobStatus, JobUsage, ManifestItem, ProbeOrigin, ProbeResult, StoryChange, Usage } from "../../shared/types";
 import { type DiscoveredModel, listModels, noReply, streamModel } from "../ai/adapters";
+import { fitMessages } from "../ai/budget";
+import { manifestOf } from "../ai/context";
 import { classifyError, ModelError } from "../ai/errors";
 import { openKey } from "../ai/secrets";
+import type { Recall } from "../ai/recall";
+import { parseSummary, type StoryInput } from "../ai/story";
 import type { ChatMessage, ModelRequest, ModelSnapshot } from "../ai/types";
+import { callUsage } from "../ai/usage";
 import { describeFailure, dropOldFailures, type FailureText, insertFailure, recordFailure } from "../failures";
 import { getDb, newId, utcDate } from "../lib";
-import { aiProviders, chapters, generationJobs, usageDaily, volumes } from "../schema";
-import { DONE_MARK, joinText, trimToSeam } from "./text";
+import { aiProviders, generationJobs, usageDaily } from "../schema";
+import { findPassages } from "./recall";
+import { saveSummary, type SummarySink } from "./summary";
+import { DONE_MARK, joinText, RESUME_ASK, segmentAsk, trimToSeam } from "./text";
 
 /** 任务要做什么。创建时定好，之后不变 */
 export type JobPlan = {
@@ -24,26 +31,48 @@ export type JobPlan = {
   points: string[];
   targetWords: number | null;
   maxOutput: number;
+  /** 老任务可能没有存输入预算 */
+  budgetTokens?: number;
+  recall?: Recall & { manifest: ManifestItem[] };
   /** 模型调用次数上限，防止花费失控 */
   maxCalls: number;
   /** 断点续写时已有的正文 */
   prior: string;
-  /** 辅助动作的结果写到哪里。was 是发起时的摘要，用来看出作者有没有趁生成的时候改它；早先存下的任务没有 was 和 at */
-  sink: { kind: "chapterSummary"; id: string; version: number; was?: string } | { kind: "volumeSummary"; id: string; at?: number; was?: string } | null;
+  /** 首轮只发送能放进预算的结尾，落盘时仍保留全部已写内容。 */
+  priorLength?: number;
+  sink: SummarySink<StoryInput> | null;
 };
+
+// 重启后只会保存已有结果，不会重新请求模型。不要把整本前情、选区和已写正文再存进一行。
+type RecoveryPlan = Pick<JobPlan, "jobId" | "authorId" | "action"> & {
+  model: Pick<ModelSnapshot, "label" | "modelName" | "providerName">;
+  sink: SummarySink | null;
+};
+
+function recoveryPlan({ jobId, authorId, action, model, sink }: JobPlan): RecoveryPlan {
+  const { label, modelName, providerName } = model;
+  let target: SummarySink | null = sink;
+  if (sink?.kind === "chapterSummary" && sink.story) {
+    const { chapterId, revision } = sink.story.previous;
+    target = { ...sink, story: { previous: { chapterId, revision } } };
+  }
+  return { jobId, authorId, action, model: { label, modelName, providerName }, sink: target };
+}
 
 type State = {
   status: JobStatus;
   phase: JobPhase;
   phaseSince: number;
   note: string;
-  usage: Usage;
+  usage: JobUsage;
   estimated: boolean;
   costMicros: number;
   error: string | null;
   finishedAt: number | null;
   /** 结果是否已经写回 D1 */
   synced: boolean;
+  changes?: StoryChange[];
+  recalled?: ManifestItem[];
 };
 
 const HEARTBEAT = 30_000;
@@ -92,7 +121,7 @@ export class GenerationJob extends DurableObject<Env> {
   private state: State | null = null;
   /** 正在把结果写回 D1 */
   private finishing: Promise<void> | null = null;
-  private plan: JobPlan | null = null;
+  private plan: RecoveryPlan | null = null;
   /** 最近记下的那次失败，免得同一次记两遍 */
   private noted: unknown = null;
 
@@ -109,7 +138,7 @@ export class GenerationJob extends DurableObject<Env> {
       const row = this.sql.exec<{ value: string }>("select value from meta where key = ?", key).toArray()[0];
       return row ? (JSON.parse(row.value) as T) : null;
     };
-    this.plan = read<JobPlan>("plan");
+    this.plan = read<RecoveryPlan>("plan");
     this.state = read<State>("state");
     if (this.state) {
       this.text = this.sql.exec<{ text: string }>("select text from chunks order by seq").toArray().map((r) => r.text).join("");
@@ -121,8 +150,8 @@ export class GenerationJob extends DurableObject<Env> {
 
   async start(plan: JobPlan): Promise<void> {
     if (this.plan) return;
-    this.plan = plan;
-    this.write("plan", plan);
+    this.plan = recoveryPlan(plan);
+    this.write("plan", this.plan);
     this.setState({
       status: "running", phase: "connecting", phaseSince: Date.now(), note: "", usage: ZERO_USAGE,
       estimated: false, costMicros: 0, error: null, finishedAt: null, synced: false,
@@ -239,7 +268,16 @@ export class GenerationJob extends DurableObject<Env> {
         throw new ModelError("auth", "存着的 API Key 解不开，多半是 MASTER_KEY 换过了。请在“模型”页重新填一次 Key", "这个模型的接入信息失效了。请告诉管理员，或先换一个模型");
       });
 
-      if (plan.mode === "segmented") await this.writeSegments(plan, apiKey, control);
+      if (plan.sink?.kind === "chapterSummary") {
+        // 内部提取格式不进入订阅流和摘要正文，用量仍按完整输出计。
+        const result = await this.call(plan, apiKey, [{ role: "user", content: plan.user }], control, false, true);
+        const { summary, changes } = parseSummary(result.captured, plan.sink.story);
+        if (!summary) throw new ModelError("bad_request", "模型没有写出摘要，请重试。");
+        this.setState({ ...this.state!, changes });
+        this.replaceText(summary);
+      } else if (plan.action === "check" && plan.recall) {
+        await this.checkWithRecall(plan, plan.recall, apiKey, control);
+      } else if (plan.mode === "segmented") await this.writeSegments(plan, apiKey, control);
       else await this.writeWhole(plan, apiKey, control);
       await this.finish("done", null);
     } catch (error) {
@@ -272,9 +310,21 @@ export class GenerationJob extends DurableObject<Env> {
     await this.finish("interrupted", RESTARTED);
   }
 
+  /** 关键词只用于服务端检索。两次请求共用一个任务、取消信号和账本。 */
+  private async checkWithRecall(plan: JobPlan, recall: NonNullable<JobPlan["recall"]>, apiKey: string, control: AbortController) {
+    const first = { ...plan, system: [recall.system], maxOutput: recall.maxOutput };
+    const { captured } = await this.call(first, apiKey, [{ role: "user", content: recall.user }], control, false, true);
+    const items = await findPassages(getDb(this.env), recall, captured, control.signal);
+    control.signal.throwIfAborted();
+    const excerpts = items.filter((i) => i.included).map((i) => i.text).join("\n\n");
+    this.setState({ ...this.state!, recalled: [...recall.manifest, ...manifestOf(items)] });
+    const system = excerpts ? [...plan.system, excerpts] : plan.system;
+    await this.call({ ...plan, system }, apiKey, [{ role: "user", content: plan.user }], control, false);
+  }
+
   /** 一次写完。输出被截断或字数明显不够时才补调用 */
   private async writeWhole(plan: JobPlan, apiKey: string, control: AbortController): Promise<void> {
-    let messages: ChatMessage[] = plan.prior ? this.resumeMessages(plan) : [{ role: "user", content: plan.user }];
+    let messages: ChatMessage[] = plan.prior ? this.resumeMessages(plan, plan.priorLength) : [{ role: "user", content: plan.user }];
     let toppedUp = false;
     for (let call = 1; ; call++) {
       const { reason, wroteNothing } = await this.call(plan, apiKey, messages, control, toppedUp);
@@ -305,10 +355,8 @@ export class GenerationJob extends DurableObject<Env> {
   /** 按要点逐段写，每段都带上前面已写的内容 */
   private async writeSegments(plan: JobPlan, apiKey: string, control: AbortController): Promise<void> {
     const total = plan.points.length;
-    const each = plan.targetWords ? Math.max(100, Math.round(plan.targetWords / total / 50) * 50) : null;
     for (let i = 0; i < total; i++) {
-      const last = i === total - 1;
-      const ask = `现在只写第 ${i + 1} 条要点：${plan.points[i]}\n${each ? `约 ${each} 字。` : ""}${last ? "这是最后一段，写到章末该停的地方。" : "写完这一条就停，不要写后面的要点，也不要收尾。"}只输出这一段正文。`;
+      const ask = segmentAsk(plan.points, plan.targetWords, i);
       const written = this.text.trim();
       const messages: ChatMessage[] = written
         ? [{ role: "user", content: plan.user }, { role: "assistant", content: written }, { role: "user", content: ask }]
@@ -319,17 +367,19 @@ export class GenerationJob extends DurableObject<Env> {
     }
   }
 
-  private resumeMessages(plan: JobPlan): ChatMessage[] {
+  private resumeMessages(plan: JobPlan, length?: number): ChatMessage[] {
+    const written = this.text.trim();
     return [
       { role: "user", content: plan.user },
-      { role: "assistant", content: this.text.trim() },
-      { role: "user", content: "上面写到一半停住了。从最后一句之后另起一段接着写完，不要重复已有的文字，也不要解释。" },
+      { role: "assistant", content: length ? written.slice(-length) : written },
+      { role: "user", content: RESUME_ASK },
     ];
   }
 
   /** 一次模型调用。写出第一个字之前的临时故障自动重试；写出字以后失败就停下，不重跑 */
-  private async call(plan: JobPlan, apiKey: string, messages: ChatMessage[], control: AbortController, mayDecline: boolean) {
-    const delays = [2000, 6000, 15_000, 30_000];
+  private async call(plan: JobPlan, apiKey: string, messages: ChatMessage[], control: AbortController, mayDecline: boolean, capture = false) {
+    const inputTokens = fitMessages(plan.system, messages, plan.budgetTokens ?? Infinity);
+    const delays = plan.action === "check" ? [] : [2000, 6000, 15_000, 30_000];
     for (let attempt = 0; ; attempt++) {
       const start = this.text.length;
       const n = this.sql.exec<{ n: number }>("insert into calls (started_at) values (?) returning n", Date.now()).one().n;
@@ -338,6 +388,7 @@ export class GenerationJob extends DurableObject<Env> {
       let reason: "stop" | "length" | null = null;
       let failure: unknown = null;
       // 模型可能回答“没什么可写的了”，确认不是这个记号之前先不显示
+      let captured = "";
       let held = mayDecline ? "" : null;
       const reply = noReply();
       const signal = AbortSignal.any([control.signal, AbortSignal.timeout(CALL_TIMEOUT)]);
@@ -345,6 +396,10 @@ export class GenerationJob extends DurableObject<Env> {
         const request: ModelRequest = { system: plan.system, messages, maxOutput: plan.maxOutput };
         for await (const event of streamModel(plan.model, apiKey, request, signal, reply)) {
           if (event.type === "text") {
+            if (capture) {
+              captured += event.text;
+              continue;
+            }
             this.setPhase("writing");
             if (held !== null) {
               held += event.text;
@@ -369,11 +424,13 @@ export class GenerationJob extends DurableObject<Env> {
         failure = error;
       }
       this.persist();
-      const written = this.text.length > start;
-      const cost = this.account(plan, messages, usage, this.text.slice(start), written || usage !== null);
+      const output = capture ? captured : this.text.slice(start);
+      const written = output.length > 0;
+      const history = messages.find((m) => m.role === "assistant")?.content;
+      const cost = this.account(plan, inputTokens, usage, output, history);
       this.sql.exec("update calls set ended_at = ?, reason = ?, usage = ?, error = ? where n = ?", Date.now(), reason, JSON.stringify(cost), failure ? String((failure as Error).message ?? failure) : null, n);
 
-      if (!failure) return { reason: reason!, wroteNothing: !written };
+      if (!failure) return { reason: reason!, wroteNothing: !written, captured };
       if (control.signal.aborted) throw failure;
       const error = signal.aborted ? new ModelError("timeout", "模型超过 10 分钟没有写完，已停止等待") : classifyError(failure);
       this.note(error, failure, reply, apiKey);
@@ -386,22 +443,20 @@ export class GenerationJob extends DurableObject<Env> {
   }
 
   /** 记这次调用的用量。中断时拿不到完整用量，按文字长度估 */
-  private account(plan: JobPlan, messages: ChatMessage[], usage: Usage | null, output: string, billable: boolean): Usage {
-    if (!billable) return ZERO_USAGE;
+  private account(plan: JobPlan, inputTokens: number, usage: Usage | null, output: string, history?: string): Usage {
+    if (!output && !usage) return ZERO_USAGE;
     const state = this.state!;
-    const guessedOutput = estimateTokens(output);
-    let used: Usage;
-    let estimated = false;
-    if (!usage) {
-      used = { ...ZERO_USAGE, input: estimateTokens([...plan.system, ...messages.map((m) => m.content)].join("")), output: guessedOutput };
-      estimated = true;
-    } else if (usage.output < guessedOutput / 3) {
-      used = { ...usage, output: guessedOutput };
-      estimated = true;
-    } else {
-      used = usage;
-    }
-    this.setState({ ...state, usage: addUsage(state.usage, used), costMicros: state.costMicros + costMicros(used, plan.model.price), estimated: state.estimated || estimated });
+    const { used, actual, estimated } = callUsage(usage, inputTokens, output);
+    const totals: JobUsage = {
+      ...addUsage(state.usage, used),
+      calls: (state.usage.calls ?? 0) + 1,
+      estimatedInput: (state.usage.estimatedInput ?? 0) + inputTokens,
+      inputEstimated: !!state.usage.inputEstimated || actual === undefined,
+      rounds: [...(state.usage.rounds ?? []), {
+        estimatedInput: inputTokens, input: actual, history: history ? estimateTokens(history) : undefined,
+      }],
+    };
+    this.setState({ ...state, usage: totals, costMicros: state.costMicros + costMicros(used, plan.model.price), estimated: state.estimated || estimated });
     return used;
   }
 
@@ -518,8 +573,7 @@ export class GenerationJob extends DurableObject<Env> {
     const failed = this.sql.exec<{ n: number; at: number; record: string }>("select n, at, record from failures order by n limit 50").toArray();
     const once = sql`exists (select 1 from ${generationJobs} where ${running})`;
     try {
-      const sink = plan.sink;
-      const landed = state.status === "done" && text !== "";
+      const summary = plan.sink && state.status === "done" && text ? saveSummary(db, plan.sink, text, state.changes, once) : null;
       await db.batch([
         // 列的顺序跟表定义一致
         db
@@ -534,31 +588,15 @@ export class GenerationJob extends DurableObject<Env> {
               costMicros: sql`${usageDaily.costMicros} + excluded.cost_micros`,
             },
           }),
-        // 生成期间作者改了摘要，就以作者的为准；根据更新的正文写的摘要已经先到了，也不倒退
-        ...(landed && sink?.kind === "chapterSummary"
-          ? [
-              db
-                .update(chapters)
-                .set({ summary: text, summaryVersion: sink.version, summaryEdited: false, summaryAt: Date.now() })
-                .where(and(
-                  eq(chapters.id, sink.id), once,
-                  or(eq(chapters.summaryEdited, false), eq(chapters.summary, sink.was ?? "")),
-                  or(isNull(chapters.summaryVersion), lte(chapters.summaryVersion, sink.version)),
-                )),
-            ]
-          : []),
-        ...(landed && sink?.kind === "volumeSummary"
-          ? [
-              db
-                .update(volumes)
-                .set({ summary: text, summaryEdited: false, summaryAt: sink.at })
-                .where(and(eq(volumes.id, sink.id), once, or(eq(volumes.summaryEdited, false), eq(volumes.summary, sink.was ?? "")))),
-            ]
-          : []),
+        ...(summary?.statements ?? []),
         db
           .update(generationJobs)
           .set({
-            status: state.status, text, wordCount: countProse(text), usage: state.usage, usageEstimated: state.estimated,
+            summaryResult: summary?.result,
+            ...(state.recalled ? { manifest: state.recalled } : {}),
+            status: state.status, text, wordCount: countProse(text),
+            usage: { ...state.usage, rounds: (state.usage.calls ?? 0) > 1 && state.usage.rounds?.length === state.usage.calls ? state.usage.rounds : undefined },
+            usageEstimated: state.estimated,
             costMicros: state.costMicros, error: state.error, finishedAt: state.finishedAt,
             // 作者自己停掉、又什么都没写出来，就没有要处理的东西。失败和被拒绝的留着，好让作者重试或换模型
             ...(text === "" && state.status === "cancelled" ? { disposition: "auto" as const } : {}),

@@ -263,7 +263,7 @@ function EditProvider({ provider, onClose }: { provider: Provider; onClose: () =
   );
 }
 
-type Discovered = { modelName: string; label: string; contextWindow?: number; maxOutput?: number; input?: number; output?: number };
+type Discovered = { modelName: string; label: string; contextWindow?: number; maxInput?: number; maxOutput?: number; input?: number; output?: number };
 
 function ModelDialog({ provider, model, onClose }: { provider: Provider; model: Model | null; onClose: () => void }) {
   const known = PROVIDER_PRESETS.flatMap((p) => p.models);
@@ -279,7 +279,12 @@ function ModelDialog({ provider, model, onClose }: { provider: Provider; model: 
     setForm({
       modelName,
       label: preset?.label ?? found?.label ?? modelName,
-      caps: { ...(preset?.caps ?? DEFAULT_CAPS), ...(found?.contextWindow ? { contextWindow: found.contextWindow } : {}), ...(found?.maxOutput ? { maxOutput: found.maxOutput } : {}) },
+      caps: {
+        ...(preset?.caps ?? DEFAULT_CAPS),
+        ...(found?.contextWindow ? { contextWindow: found.contextWindow } : {}),
+        ...(found?.maxInput ? { maxInput: found.maxInput } : {}),
+        ...(found?.maxOutput ? { maxOutput: found.maxOutput } : {}),
+      },
       price: preset?.price ?? { ...DEFAULT_PRICE, input: found?.input ?? 0, output: found?.output ?? 0, cacheRead: found?.input ?? 0, cacheWrite: found?.input ?? 0 },
     });
   };
@@ -323,6 +328,9 @@ function ModelDialog({ provider, model, onClose }: { provider: Provider; model: 
           <fieldset className="grid2">
             <Field label="上下文窗口（token）">{(id) => <input id={id} type="number" min={4000} value={form.caps.contextWindow} onChange={(e) => caps({ contextWindow: Number(e.target.value) })} />}</Field>
             <Field label="单次最多输出（token）">{(id) => <input id={id} type="number" min={500} value={form.caps.maxOutput} onChange={(e) => caps({ maxOutput: Number(e.target.value) })} />}</Field>
+            <Field label="输入上限（token，可选）" hint="留空时按窗口和预留输出计算">
+              {(id) => <input id={id} type="number" min={1} max={20_000_000} value={form.caps.maxInput ?? ""} onChange={(e) => caps({ maxInput: e.target.value ? Number(e.target.value) : undefined })} />}
+            </Field>
           </fieldset>
           <Field label="思考">
             {(id) => (

@@ -6,6 +6,34 @@ const run = (db: DatabaseSync, name: string) => {
   for (const sql of readFileSync(`migrations/${name}.sql`, "utf8").split("--> statement-breakpoint")) db.exec(sql);
 };
 
+test("新增章节故事记录保留旧稿和摘要，删除章节时只清理关联数据", () => {
+  const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true });
+  for (const name of ["0000_init", "0001_admin", "0002_shared_models", "0003_failures", "0004_summary_edits"]) run(db, name);
+  db.exec(`
+    insert into user (id, name, email, role) values ('u', '作者', 'user@ink.test', 'author');
+    insert into novels (id, author_id, title, slug, created_at, updated_at) values ('n', 'u', '长夜', 'night', 1, 1);
+    insert into volumes (id, novel_id, title, position, summary) values ('v', 'n', '卷一', 0, '旧卷摘要');
+    insert into chapters (id, novel_id, volume_id, title, position, summary, created_at, updated_at) values ('c', 'n', 'v', '重逢', 0, '旧摘要', 1, 1);
+    insert into chapter_bodies (chapter_id, draft, published) values ('c', '草稿', '发布版');
+  `);
+  run(db, "0005_chapter_story");
+  run(db, "0006_volume_order");
+  run(db, "0007_summary_result");
+  expect(db.prepare("select summary, summary_at, order_version, summary_order_version from volumes").get())
+    .toMatchObject({ summary: "旧卷摘要", summary_at: null, order_version: 0, summary_order_version: 0 });
+  expect(db.prepare("select summary, draft, published from chapters join chapter_bodies on id=chapter_id").get())
+    .toMatchObject({ summary: "旧摘要", draft: "草稿", published: "发布版" });
+  expect(db.prepare("select * from chapter_story").all()).toEqual([]);
+  db.exec("insert into chapter_story values ('c', 1, '[]')");
+  expect(() => db.exec("insert into chapter_story values ('c', 2, '[]')")).toThrow();
+  expect(() => db.exec("insert into chapter_story values ('unknown', 1, '[]')")).toThrow();
+  db.exec("delete from chapters where id='c'");
+  expect(db.prepare("select * from chapter_story").all()).toEqual([]);
+  expect(db.prepare("select id from volumes").all()).toHaveLength(1);
+  expect(db.prepare("pragma foreign_key_check").all()).toEqual([]);
+  db.close();
+});
+
 test("供应商改为全站共用：管理员的连同模型都保留，作者自己填的不带过去", () => {
   // D1 上外键一直开着，这里也开着
   const db = new DatabaseSync(":memory:", { enableForeignKeyConstraints: true });
@@ -52,9 +80,16 @@ test("旧摘要：和生成结果一致的算模型写的，其余当作者改�
     job.run(`v-${id}`, null, id, "summarizeVolume");
   }
   run(db, "0004_summary_edits");
+  run(db, "0005_chapter_story");
+  run(db, "0006_volume_order");
+  run(db, "0007_summary_result");
+  const history = db.prepare("select text, manifest, summary_result from generation_jobs").all();
+  expect(history).toHaveLength(4);
+  for (const row of history) expect(row).toEqual({ text: "模型写的。", manifest: "[]", summary_result: null });
   for (const table of ["chapters", "volumes"]) {
     expect(db.prepare(`select id, summary_edited as edited, summary_at as at from ${table} order by id`).all().map((r) => ({ ...r }))).toEqual([
       { id: "edited", edited: 1, at: null }, { id: "hand", edited: 1, at: null }, { id: "model", edited: 0, at: null }, { id: "none", edited: 0, at: null },
     ]);
   }
+  db.close();
 });

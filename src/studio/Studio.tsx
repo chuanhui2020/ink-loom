@@ -1,15 +1,17 @@
 import type { Editor } from "@tiptap/core";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link, Navigate, useNavigate, useParams } from "react-router";
-import { type ChapterBrief, type ChapterMeta, EMPTY_BRIEF, type NovelDetail } from "../../shared/types";
-import { type Picks, ContinueButton, SelectionBar } from "../ai/actions";
+import { type ChapterMeta, type NovelDetail } from "../../shared/types";
+import { type Continuation, ContinueButton, SelectionBar, useContinuation } from "../ai/actions";
+import { ChapterBriefProvider, useBrief, useFlushMaterials } from "../ai/brief";
 import { useBible } from "../ai/data";
 import { DraftLayer } from "../ai/Drafts";
+import { type Picks, storedPicks } from "../ai/picks";
 import { summarizePublished } from "../ai/summaries";
 import { api, ApiFailure, errorText } from "../api";
-import { useAutosave } from "../autosave";
+import { Forms, useBookForms, useNewBookForms } from "../autosave";
 import { type Command, Palette, useCommands, useShortcut } from "../commands";
-import { chapterKey, loadChapter, orderedChapters, patchChapterMeta, queryClient, refreshNovel, useChapter, useNovel } from "../data";
+import { chapterKey, loadChapter, orderedChapters, patchChapterMeta, queryClient, refreshNovel, useNovel } from "../data";
 import { type Counts, countEditor, ProseEditor } from "../editor/ProseEditor";
 import { type ChapterSync, openChapter, type SaveState } from "../editor/sync";
 import { Button, Icon, IconButton, Menu, toast, toggleTheme, useStored } from "../ui";
@@ -42,11 +44,13 @@ export function Studio() {
     const target = ordered.find((c) => c.id === last) ?? ordered[0];
     if (target) return <Navigate to={`/studio/${novelId}/${target.id}`} replace />;
   }
-  return <Workspace detail={detail} chapter={chapter ?? null} />;
+  return <Workspace key={novelId} detail={detail} chapter={chapter ?? null} />;
 }
 
 function Workspace({ detail, chapter }: { detail: NovelDetail; chapter: ChapterMeta | null }) {
   const { novel } = detail;
+  const forms = useNewBookForms(novel.id);
+  const conflict = useSyncExternalStore(forms.subscribe, forms.firstConflict);
   const [showOutline, setShowOutline] = useStored("panel:outline", matchMedia("(min-width: 901px)").matches);
   const [focus, setFocus] = useState(false);
   const [dialog, setDialog] = useState<"info" | "writing" | null>(null);
@@ -76,6 +80,16 @@ function Workspace({ detail, chapter }: { detail: NovelDetail; chapter: ChapterM
   const ordered = orderedChapters(detail);
   const at = ordered.findIndex((c) => c.id === chapter?.id);
   const go = (c: ChapterMeta | undefined) => c && void navigate(`/studio/${novel.id}/${c.id}`);
+  const inVolume = conflict?.kind === "volume" || conflict?.kind === "outline";
+  const target = conflict && (inVolume
+    ? chapter?.volumeId === conflict.id ? chapter : ordered.find((c) => c.volumeId === conflict.id)
+    : ordered.find((c) => c.id === conflict.id));
+  const reviewConflict = () => {
+    if (!conflict) return;
+    if (target && target.id !== chapter?.id) go(target);
+    openTab(conflict.kind === "brief" ? "brief" : "story");
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`.material-conflict[aria-label="${conflict.label}保存冲突"]`)?.focus());
+  };
   useCommands([
     ...ordered.filter((c) => c.id !== chapter?.id).map((c): Command => ({ id: `go:${c.id}`, label: c.title, group: detail.volumes.find((v) => v.id === c.volumeId)?.title ?? "", run: () => go(c) })),
     ...(at > 0 ? [{ id: "prev", label: "打开上一章", group: "章节", run: () => go(ordered[at - 1]) }] : []),
@@ -110,13 +124,21 @@ function Workspace({ detail, chapter }: { detail: NovelDetail; chapter: ChapterM
         <LookButton focus={focus} onFocus={() => setFocus(!focus)} />
         {!focus && <button type="button" className="panel-btn" aria-pressed={showPanel} aria-label="AI 面板" title={showPanel ? "收起 AI 面板" : "打开 AI 面板"} onClick={togglePanel}><Icon name="right" /><span>AI 面板</span></button>}
       </header>
+      {conflict && target && (
+        <button type="button" className="material-alert" onClick={reviewConflict}>
+          <span>《{inVolume ? detail.volumes.find((v) => v.id === conflict.id)?.title : target.title}》的{conflict.label}有两份修改</span>
+          <strong>去核对</strong>
+        </button>
+      )}
       <div className="panes">
         {showOutline && !focus && (
           <aside className="pane-left"><Outline detail={detail} chapterId={chapter?.id ?? ""} /></aside>
         )}
         {(showOutline || showPanel) && !focus && <button type="button" className="scrim" tabIndex={-1} aria-label="收起面板" onClick={() => { setShowOutline(false); setShowPanel(false); }} />}
         {chapter ? (
-          <ChapterPane key={chapter.id} detail={detail} chapter={chapter} showPanel={showPanel && !focus} onNovelSettings={() => setDialog("writing")} />
+          <Forms.Provider value={forms}>
+            <ChapterPane key={chapter.id} detail={detail} chapter={chapter} showPanel={showPanel && !focus} onNovelSettings={() => setDialog("writing")} />
+          </Forms.Provider>
         ) : (
           <main className="sheet-scroll"><p className="page-note">这部作品还没有章节，在目录里点“新建章节”。</p></main>
         )}
@@ -149,6 +171,9 @@ function useChapterSync(novelId: string, chapterId: string) {
       (id, body, version, wordCount) => {
         patchChapterMeta(novelId, id, { version, wordCount, updatedAt: Date.now() });
         queryClient.setQueryData<Awaited<ReturnType<typeof loadChapter>>>(chapterKey(id), (d) => d && { ...d, draft: body });
+        // 切章后才同步完的前文也会改变当前章的上下文、人物状态和未收伏笔。
+        void queryClient.invalidateQueries({ queryKey: ["context"], predicate: (q) => q.queryKey[1] !== id });
+        void queryClient.invalidateQueries({ queryKey: ["story", novelId], predicate: (q) => q.queryKey[2] !== id });
       },
     ).then(
       (s) => !stale && setSync(s),
@@ -175,7 +200,7 @@ function ChapterPane(props: PaneProps) {
     );
   }
   if (!sync) return <main className="sheet-scroll"><p className="page-note">正在打开这一章……</p></main>;
-  return <ChapterEditor {...props} sync={sync} />;
+  return <ChapterBriefProvider novelId={detail.novel.id} chapterId={chapter.id}><ChapterEditor {...props} sync={sync} /></ChapterBriefProvider>;
 }
 
 function ChapterEditor({ detail, chapter, sync, showPanel, onNovelSettings }: PaneProps & { sync: ChapterSync }) {
@@ -186,12 +211,17 @@ function ChapterEditor({ detail, chapter, sync, showPanel, onNovelSettings }: Pa
   const [history, setHistory] = useState(false);
   const scroller = useRef<HTMLElement>(null);
   const onEditor = useCallback((e: Editor | null) => setEditor(e), []);
-  const [picks, setPicks] = useStored<Picks>(`picks:${chapter.id}`, { pins: [], excludes: [] });
+  const [savedPicks, setPicks] = useStored<Picks>(`picks:${chapter.id}`, { pins: [], excludes: [] });
+  const picks = useMemo(() => storedPicks(savedPicks), [savedPicks]);
   const [continuing, setContinuing] = useState(false);
+  const continuation = useContinuation();
+  const [selectionInstruction, setSelectionInstruction] = useState("");
+  const forms = useBookForms();
   useShortcut("j", () => setContinuing(true));
   // 习惯按 Ctrl+S 的人会得到一个确认，而不是浏览器的另存为
   const saveNow = async () => {
-    toast((await sync.flush()) ? "已保存" : "还没同步到服务器，内容已存在本机", { tone: "info" });
+    const [written, ...saved] = await Promise.all([sync.flush(), ...forms.groups.map((group) => group.flush())]);
+    if (saved.every(Boolean)) toast(written ? "已保存" : "还没同步到服务器，内容已存在本机", { tone: "info" });
   };
   useShortcut("s", () => void saveNow());
   useCommands([
@@ -206,12 +236,12 @@ function ChapterEditor({ detail, chapter, sync, showPanel, onNovelSettings }: Pa
         <article className="sheet">
           <TitleInput novelId={novelId} chapter={chapter} onEnter={() => editor?.commands.focus("start")} />
           <ProseEditor key={revision} sync={sync} scroller={scroller} onEditor={onEditor} />
-          {editor && <DraftLayer editor={editor} chapterId={chapter.id} sync={sync} />}
+          {editor && <DraftLayer editor={editor} chapterId={chapter.id} sync={sync} picks={picks} />}
         </article>
-        {editor && <SelectionBar editor={editor} chapterId={chapter.id} sync={sync} picks={picks} />}
+        {editor && <SelectionBar editor={editor} chapterId={chapter.id} sync={sync} picks={picks} instruction={selectionInstruction} setInstruction={setSelectionInstruction} />}
       </main>
       <footer className="statusbar">
-        {editor && <ContinueButton editor={editor} chapterId={chapter.id} sync={sync} picks={picks} open={continuing} setOpen={setContinuing} />}
+        {editor && <ContinueButton editor={editor} chapterId={chapter.id} sync={sync} picks={picks} open={continuing} setOpen={setContinuing} continuation={continuation} />}
         <WordCount editor={editor} />
         <SaveBadge state={state} onRetry={() => sync.retryNow()} />
         <span className="spacer" />
@@ -238,7 +268,7 @@ function ChapterEditor({ detail, chapter, sync, showPanel, onNovelSettings }: Pa
         />
         <PublishButton novelId={novelId} chapter={chapter} sync={sync} dirty={state.kind !== "saved"} slug={detail.novel.slug} />
       </footer>
-      {showPanel && editor && <SidePanel detail={detail} chapter={chapter} editor={editor} sync={sync} picks={picks} setPicks={setPicks} onNovelSettings={onNovelSettings} />}
+      {showPanel && editor && <SidePanel detail={detail} chapter={chapter} editor={editor} sync={sync} picks={picks} setPicks={setPicks} continuation={continuation} selectionInstruction={selectionInstruction} onNovelSettings={onNovelSettings} />}
       {state.kind === "conflict" && (
         <ConflictDialog sync={sync} theirs={state.theirs} onResolved={(kept) => kept === "theirs" && setRevision((n) => n + 1)} />
       )}
@@ -250,21 +280,23 @@ function ChapterEditor({ detail, chapter, sync, showPanel, onNovelSettings }: Pa
 const TABS = { brief: "生成单", bible: "设定", story: "前情", context: "发送内容" } as const;
 type Tab = keyof typeof TABS;
 
-function SidePanel({ detail, chapter, editor, sync, picks, setPicks, onNovelSettings }: {
+function SidePanel({ detail, chapter, editor, sync, picks, setPicks, continuation, selectionInstruction, onNovelSettings }: {
   detail: NovelDetail; chapter: ChapterMeta; editor: Editor; sync: ChapterSync; picks: Picks; setPicks: (picks: Picks) => void; onNovelSettings: () => void;
+  continuation: Continuation;
+  selectionInstruction: string;
 }) {
   const [tab, setTab] = useStored<Tab>("panel:tab", "brief");
+  const [idea, setIdea] = useState("");
   useEffect(() => {
     const open = (e: Event) => setTab((e as CustomEvent<Tab>).detail);
     window.addEventListener("panel:tab", open);
     return () => window.removeEventListener("panel:tab", open);
   }, []);
-  const loaded = useChapter(chapter.id);
+  const form = useBrief();
+  const flushMaterials = useFlushMaterials();
   const bible = useBible(detail.novel.id);
-  const form = useAutosave<ChapterBrief>(loaded.data?.brief ?? EMPTY_BRIEF, async (brief) => {
-    await api("PATCH", `/chapters/${chapter.id}`, { brief });
-    queryClient.setQueryData<Awaited<ReturnType<typeof loadChapter>>>(chapterKey(chapter.id), (d) => d && { ...d, brief });
-  });
+  const { flush } = form;
+  useEffect(() => () => { void flush(); }, [flush]);
   return (
     <aside className="pane-right" aria-label="AI 面板">
       <div className="tabbar" role="tablist">
@@ -273,12 +305,12 @@ function SidePanel({ detail, chapter, editor, sync, picks, setPicks, onNovelSett
         ))}
       </div>
       {tab === "brief" && (
-        <BriefTab detail={detail} chapter={chapter} bible={bible.data ?? []} form={form} picks={picks} onOpen={setTab} />
+        <BriefTab detail={detail} chapter={chapter} bible={bible.data ?? []} form={form} picks={picks} idea={idea} setIdea={setIdea} onOpen={setTab} />
       )}
       {tab === "bible" && <BibleTab novelId={detail.novel.id} entries={bible.data ?? []} />}
       {tab === "story" && <StoryTab detail={detail} chapter={chapter} sync={sync} onNovelSettings={onNovelSettings} />}
       {tab === "context" && (
-        <ContextTab editor={editor} chapterId={chapter.id} stamp={JSON.stringify([loaded.data?.brief, chapter.title])} picks={picks} setPicks={setPicks} flush={form.flush} />
+        <ContextTab editor={editor} chapterId={chapter.id} detail={detail} bible={bible.data ?? []} stamp={JSON.stringify(form.value)} picks={picks} setPicks={setPicks} flush={flushMaterials} continuation={continuation} idea={idea} selectionInstruction={selectionInstruction} />
       )}
     </aside>
   );
@@ -299,6 +331,8 @@ function TitleInput({ novelId, chapter, onEnter }: { novelId: string; chapter: C
     patchChapterMeta(novelId, chapter.id, { title });
     try {
       await api("PATCH", `/chapters/${chapter.id}`, { title });
+      void queryClient.invalidateQueries({ queryKey: ["context", chapter.id] });
+      void queryClient.invalidateQueries({ queryKey: ["story", novelId] });
     } catch (error) {
       toast(`标题没存上：${errorText(error)}`, { tone: "error" });
       void refreshNovel(novelId);
@@ -370,6 +404,7 @@ function SaveBadge({ state, onRetry }: { state: SaveState; onRetry: () => void }
 
 function PublishButton({ novelId, chapter, sync, dirty, slug }: { novelId: string; chapter: ChapterMeta; sync: ChapterSync; dirty: boolean; slug: string }) {
   const [busy, setBusy] = useState(false);
+  const forms = useBookForms();
   const upToDate = !dirty && chapter.publishedAt !== null && chapter.publishedVersion === chapter.version && chapter.publishedTitle === chapter.title;
   const publish = async () => {
     setBusy(true);
@@ -383,7 +418,11 @@ function PublishButton({ novelId, chapter, sync, dirty, slug }: { novelId: strin
       toast(chapter.publishedAt === null ? "已发布，读者可以看到了" : "已更新，读者会看到新内容", {
         action: { label: "去看看", run: () => window.open(`/n/${slug}/${chapter.id}`, "_blank", "noopener") },
       });
-      void summarizePublished(novelId, chapter.id);
+      // 发布正文不依赖生成单。之后的自动提取需要最新的出场人物，也要先保护作者刚改过的摘要。
+      const current = (id: string) => id === chapter.id;
+      void Promise.all([forms.brief.flush(current), forms.chapter.flush(current)]).then((saved) => {
+        if (saved.every(Boolean)) return summarizePublished(novelId, chapter.id);
+      });
     } catch (error) {
       toast(errorText(error), { tone: "error" });
     } finally {

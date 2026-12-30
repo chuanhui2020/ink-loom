@@ -122,7 +122,11 @@ describe("全站共用", () => {
     expect((await seen()).at(-1)!.body.temperature).toBe(1.2);
 
     const other = await Author.create();
-    for (const [method, path] of [["GET", `/jobs/${mine.id}`], ["GET", `/jobs/${mine.id}/events`], ["POST", `/jobs/${mine.id}/cancel`], ["GET", `/chapters/${chapterId}/jobs`]] as const) {
+    for (const [method, path] of [
+      ["GET", `/jobs/${mine.id}`], ["GET", `/jobs/${mine.id}?view=manifest`], ["GET", `/jobs/${mine.id}?view=result`],
+      ["GET", `/jobs/${mine.id}/events`], ["POST", `/jobs/${mine.id}/cancel`], ["GET", `/chapters/${chapterId}/jobs`],
+      ["GET", `/novels/${mine.novelId}/context-usage`],
+    ] as const) {
       expect((await other.raw(method, path)).status).toBe(404);
     }
     // 同一个模型谁都能选，各人的默认互不影响

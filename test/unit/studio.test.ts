@@ -3,10 +3,12 @@ import { Node } from "@tiptap/pm/model";
 import { describe, expect, test } from "vitest";
 import { bookToMarkdown, bookToText, splitBook } from "../../shared/book";
 import { DEFAULT_CAPS } from "../../shared/presets";
-import { EMPTY_BRIEF, type ChapterMeta, type Volume } from "../../shared/types";
+import { serializeProse } from "../../shared/prose";
+import { CAST_MAX, EMPTY_BRIEF, type ChapterMeta, pausedSummary, PICK_LIMITS, type Volume } from "../../shared/types";
+import { storedPicks, toggleCast, togglePick } from "../../src/ai/picks";
 import { anchorAt, around, locate } from "../../src/ai/placement";
-import { extensions, proseToJson } from "../../src/editor/doc";
-import { checkBrief, parsePoints, staleVolume, wantsSummary } from "../../src/studio/checks";
+import { docToBlocks, extensions, proseToJson } from "../../src/editor/doc";
+import { canSummarizeVolume, checkBrief, parsePoints, staleVolume, summaryScope, wantsSummary } from "../../src/studio/checks";
 
 const schema = getSchema(extensions);
 const doc = (body: string) => Node.fromJSON(schema, proseToJson(body));
@@ -51,6 +53,57 @@ describe("待定稿重新定位", () => {
     const start = d.child(0).nodeSize + 1;
     expect(around(d, start, start + 4)).toEqual({ before: "前面。", selection: "他**很**生气", after: "。\n\n后面。" });
   });
+  test("长章只取光标附近，格式和跨段选区与全文截取一致", () => {
+    const section = "他**很**生气。\n\n\n\n回头看，屋里*没有人*。\n\n---\n\n";
+    const d = doc(section.repeat(510) + "隐秘的暗号\n\n信封上的字。\n\n" + section.repeat(80));
+    const prose = (from: number, to: number) => serializeProse(docToBlocks(d.slice(from, to, true).content));
+    const middle = doc(section.repeat(510)).content.size + 1;
+    for (const at of [1, middle, d.content.size - 1]) {
+      const end = Math.min(d.content.size - 1, at + 10);
+      expect(around(d, at, end)).toEqual({
+        before: prose(0, at).slice(-9000), selection: prose(at, end), after: prose(end, d.content.size).slice(0, 900),
+      });
+      expect(anchorAt(d, at, end, 3)).toMatchObject({
+        before: d.textBetween(0, at, "\n", "\n").slice(-120), after: d.textBetween(end, d.content.size, "\n", "\n").slice(0, 120),
+      });
+    }
+  });
+  test("取选区周围的正文和定位文字不会从表情中间截断", () => {
+    const before = "😀" + "南".repeat(8878) + "😀" + "雨".repeat(119);
+    const after = "风".repeat(119) + "😀" + "北".repeat(778) + "😀";
+    const d = doc(before + "选中" + after);
+    const at = before.length + 1;
+    expect(around(d, at, at + 2)).toEqual({ before: before.slice(2), selection: "选中", after: after.slice(0, -2) });
+    expect(anchorAt(d, at, at + 2, 1)).toMatchObject({ before: "雨".repeat(119), after: "风".repeat(119) });
+  });
+});
+
+describe("本章手动选择", () => {
+  test("旧配置去重，人物状态跟随设定，保留清单外的条目，排除优先", () => {
+    expect(storedPicks(null)).toEqual({ pins: [], excludes: [] });
+    expect(storedPicks({ pins: [1, "", null, "sample", "previous:old", "sample", "character:1"], excludes: ["bible:1", "bible:1"] }))
+      .toEqual({ pins: ["sample", "previous:old"], excludes: ["bible:1"] });
+  });
+  test("达到上限仍能切换原文和摘要、撤销排除，已超限的选择不会静默丢失", () => {
+    const pins = Array.from({ length: PICK_LIMITS.pins }, (_, i) => `summary:${i}`);
+    const excludes = Array.from({ length: PICK_LIMITS.excludes }, (_, i) => `bible:${i}`);
+    const picks = { pins, excludes };
+    expect(togglePick(picks, "pins", "sample")).toBeNull();
+    expect(togglePick(picks, "excludes", "threads")).toBeNull();
+    expect(togglePick(picks, "pins", "previous:0")).toEqual({ pins: [...pins.slice(1), "previous:0"], excludes });
+    expect(togglePick(picks, "excludes", "bible:0")).toEqual({ pins, excludes: excludes.slice(1) });
+    const over = storedPicks({ pins: [...pins, "previous:old"], excludes });
+    expect(over.pins).toHaveLength(PICK_LIMITS.pins + 1);
+    expect(togglePick(over, "pins", "previous:old")).toEqual(picks);
+    expect(togglePick({ pins: [], excludes }, "pins", "bible:0")).toEqual({ pins: ["bible:0"], excludes: excludes.slice(1) });
+  });
+  test("手选出场人物时跳过已删除的编号，达到上限只允许取消", () => {
+    const selected = Array.from({ length: CAST_MAX }, (_, i) => String(i));
+    const people = [...selected, "新"].map((id) => ({ id }));
+    expect(toggleCast(selected, people, "新")).toBeNull();
+    expect(toggleCast(selected, people, "0")).toEqual(selected.slice(1));
+    expect(toggleCast(selected, people.slice(1), "新")).toEqual([...selected.slice(1), "新"]);
+  });
 });
 
 describe("生成前的提醒", () => {
@@ -70,6 +123,42 @@ describe("生成前的提醒", () => {
     expect(keys(Array(4).fill(point), { earlier: [chapter("a")] })).toEqual([]);
     expect(keys(Array(4).fill(point), { earlier: [chapter("a"), chapter("b")] })).toEqual(["summaries"]);
   });
+  test("有预览时只跳过已带全文的章，只有结尾仍提醒，钉住遗漏可以直接查看", () => {
+    const earlier = ["a", "b", "c"].map((id) => chapter(id));
+    const four = Array(4).fill(point);
+    expect(keys(four, { earlier, coverage: { fullChapters: ["a", "b", "c"], missingPins: [] } })).toEqual([]);
+    expect(keys(four, { earlier, coverage: { fullChapters: ["a", "b", "c"], missingPins: [], outdatedStory: ["旧宅"] } })).toEqual(["changes"]);
+    expect(keys(four, { earlier, coverage: { fullChapters: ["a", "b", "c"], missingPins: [], inactivePins: 2 } })).toEqual(["inactivePins"]);
+    expect(keys(four, { earlier, coverage: { fullChapters: ["a", "b"], missingPins: ["人物：沈砚"] } })).toEqual(["pins", "summaries"]);
+    expect(keys(four, { earlier, coverage: { fullChapters: ["a", "b"], missingPins: [], partialPin: "上一章原文：雨夜（结尾部分）" } })).toEqual(["partialPin", "summaries"]);
+  });
+  test("排除的章和卷不触发生成单补写，更新顺序保留目录顺序", () => {
+    const earlier = [
+      chapter("a", { volumeId: "v", summaryAt: 200 }), chapter("b"), chapter("c"),
+      chapter("d", { summary: "过时", summaryVersion: 1, version: 2 }), chapter("e"), chapter("f"),
+    ];
+    const history = {
+      earlier, volumes: [{ id: "v", summaryAt: 100, summary: "过时的卷摘要" } as Volume],
+      excludes: ["volume:v", "previous:b", "summary:d"], coverage: { fullChapters: ["f"], missingPins: [] },
+    };
+    expect(summaryScope(history).chapters.map((c) => c.id)).toEqual(["c", "e"]);
+    expect(summaryScope(history).volumes).toEqual([]);
+    expect(keys(Array(4).fill(point), history)).toEqual(["summaries"]);
+    expect(keys(Array(4).fill(point), { ...history, coverage: { fullChapters: ["c", "e", "f"], missingPins: [] } })).toEqual([]);
+  });
+  test("只跳过本次已带手写卷摘要覆盖的章，后来改过的章和自动卷摘要缺失的材料仍要提醒", () => {
+    const v = { id: "v", title: "前卷", summary: "作者概括全卷", summaryEdited: true, summaryAt: 100 } as Volume;
+    const a = chapter("a", { volumeId: "v", updatedAt: 99 });
+    const b = chapter("b", { volumeId: "v", updatedAt: 101 });
+    const coverage = { fullChapters: [], missingPins: [], includedVolumes: ["v"] };
+    const history = { earlier: [a], volumes: [v], coverage };
+    const four = Array(4).fill(point);
+    expect(keys(four, history)).toEqual([]);
+    expect(summaryScope({ ...history, earlier: [a, b] }).chapters).toEqual([b]);
+    expect(keys(four, { ...history, volumes: [{ ...v, summaryEdited: false }] })).toEqual(["summaries"]);
+    expect(keys(four, { ...history, volumes: [{ ...v, summaryAt: null }] })).toEqual(["summaries"]);
+    expect(keys(four, { ...history, coverage: { ...coverage, includedVolumes: [] } })).toEqual(["summaries"]);
+  });
   test("摘要过期：模型写的可以一键更新，作者改过的只请作者看", () => {
     const last = chapter("z");
     const four = Array(4).fill(point);
@@ -82,9 +171,16 @@ describe("生成前的提醒", () => {
     expect(keys(four, { earlier: [stale] })).toEqual([]);
     expect([chapter("n"), fresh, stale, edited, chapter("e", { wordCount: 0 })].map(wantsSummary)).toEqual([true, false, true, false, false]);
   });
+  test("清空正文后不再自动补写摘要，旧自动摘要暂停使用，手写、旧库或重新确认的可用于卷摘要", () => {
+    const cleared = chapter("c", { volumeId: "v", wordCount: 0, summary: "之前的事", summaryVersion: 1, version: 2 });
+    const items = [cleared, { ...cleared, summaryEdited: true }, { ...cleared, summaryVersion: null }, { ...cleared, summaryVersion: 2 }];
+    expect(items.map(wantsSummary)).toEqual([false, false, false, false]);
+    expect(items.map(pausedSummary)).toEqual([true, false, false, false]);
+    expect(items.map((c) => canSummarizeVolume({ id: "v" } as Volume, [c]))).toEqual([false, true, true, true]);
+  });
   test("章摘要比卷摘要新，卷摘要就过时了", () => {
     const four = Array(4).fill(point);
-    const volume = (more: Partial<Volume> = {}): Volume => ({ id: "v", title: "第一卷", position: 0, outline: "", summary: "卷摘要", summaryEdited: false, summaryAt: 100, ...more });
+    const volume = (more: Partial<Volume> = {}): Volume => ({ id: "v", title: "第一卷", position: 0, outline: "", summary: "卷摘要", summaryEdited: false, summaryAt: 100, orderVersion: 0, summaryOrderChanged: false, ...more });
     const earlier = [chapter("a", { volumeId: "v", summary: "有", summaryVersion: 1, summaryAt: 200 }), chapter("z", { volumeId: "w", summaryAt: null })];
     expect(keys(four, { earlier, volumes: [volume()] })).toEqual(["summaries"]);
     expect(keys(four, { earlier, volumes: [volume({ summaryEdited: true })] })).toEqual(["edited"]);
@@ -93,6 +189,11 @@ describe("生成前的提醒", () => {
     // 老数据没记时间：章摘要也没变过就不算过时，变过就算
     expect(staleVolume(volume({ summaryAt: null }), [{ ...earlier[0]!, summaryAt: null }])).toBe(false);
     expect(staleVolume(volume({ summaryAt: null }), earlier)).toBe(true);
+    const moved = volume({ summaryOrderChanged: true, summaryAt: 300 });
+    expect(keys(four, { earlier, volumes: [moved] })).toEqual(["order", "summaries"]);
+    expect(keys(four, { earlier, volumes: [{ ...moved, summaryEdited: true }] })).toEqual(["order"]);
+    expect(keys(four, { earlier: [chapter("z", { volumeId: "v" })], volumes: [moved] })).toEqual(["order"]);
+    expect(keys(four, { volumes: [moved] })).toEqual([]);
   });
   test("超出模型单次输出能力时建议逐段写", () => {
     expect(keys(Array(8).fill(point), { defaultWords: 8000, caps: DEFAULT_CAPS })).toEqual(["limit"]);

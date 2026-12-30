@@ -1,64 +1,108 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { errorText } from "./api";
+import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import type { ChapterBrief } from "../shared/types";
+import { api, ApiFailure, errorText } from "./api";
+import { FieldConflict, PendingFields, type SaveField } from "./fields";
 import { toast } from "./ui";
 import { unsaved } from "./unsaved";
 
-/** 边改边存的表单字段：停手一会儿就保存，离开时立刻保存 */
-export function useAutosave<T>(initial: T, save: (value: T) => Promise<unknown>, delay = 800) {
-  const [value, setValue] = useState(initial);
-  const [status, setStatus] = useState<"saved" | "dirty" | "error">("saved");
-  const box = useRef({ value: initial, saved: initial, save, timer: undefined as ReturnType<typeof setTimeout> | undefined, running: null as Promise<boolean> | null });
-  box.current.save = save;
+const labels = { brief: "生成单", chapter: "章摘要", volume: "卷摘要", outline: "卷大纲" };
+type Target = keyof typeof labels;
+const targets = Object.keys(labels) as Target[];
+type Conflict = { kind: Target; id: string; label: string };
 
-  const flush = useCallback(async (): Promise<boolean> => {
-    const b = box.current;
-    clearTimeout(b.timer);
-    if (b.running) await b.running;
-    if (b.value === b.saved) return true;
-    const sending = b.value;
-    b.running = b.save(sending).then(
-      () => {
-        b.saved = sending;
-        if (b.value === sending) {
-          unsaved.delete(b);
-          setStatus("saved");
-        }
-        return true;
-      },
+/** 仅在本标签页中保留有待存内容的作品。切到设置或书架再回来，仍然可以对照两份手改。 */
+const pending = new Map<string, BookForms>();
+
+export class BookForms {
+  private listeners = new Set<() => void>();
+  private conflict?: Conflict;
+
+  constructor(private readonly novelId: string) {}
+
+  private fields<T>(name: Target) {
+    return new PendingFields<T>(
       (error) => {
-        setStatus("error");
-        toast(`没存上：${errorText(error)}`, { tone: "error" });
-        return false;
+        if (!(error instanceof FieldConflict)) toast(`${labels[name]}没存上：${errorText(error)}`, { tone: "error" });
       },
-    ).finally(() => (b.running = null));
-    const ok = await b.running;
-    return ok && b.value !== b.saved ? flush() : ok;
-  }, []);
+      () => this.changed(),
+    );
+  }
 
-  const change = useCallback((next: T) => {
-    const b = box.current;
-    b.value = next;
-    setValue(next);
-    setStatus("dirty");
-    unsaved.add(b);
-    clearTimeout(b.timer);
-    b.timer = setTimeout(() => void flush(), delay);
-  }, [delay, flush]);
+  readonly brief = this.fields<ChapterBrief>("brief");
+  readonly chapter = this.fields<string>("chapter");
+  readonly volume = this.fields<string>("volume");
+  readonly outline = this.fields<string>("outline");
+  readonly groups = targets.map((key) => this[key]);
 
-  // 外面的值变了（比如模型刚写好摘要），手上又没有没存的改动，就换成新的
-  useEffect(() => {
-    const b = box.current;
-    if (b.value !== b.saved || b.value === initial) return;
-    b.value = b.saved = initial;
-    setValue(initial);
-  }, [initial]);
+  private changed() {
+    if (this.groups.some((group) => group.size)) {
+      unsaved.add(this);
+      pending.set(this.novelId, this);
+    } else {
+      unsaved.delete(this);
+      if (pending.get(this.novelId) === this) pending.delete(this.novelId);
+    }
+    const kind = targets.find((key) => this[key].conflict !== undefined);
+    const id = kind && this[kind].conflict;
+    if (kind === this.conflict?.kind && id === this.conflict?.id) return;
+    this.conflict = kind && id ? { kind, id, label: labels[kind] } : undefined;
+    for (const fn of this.listeners) fn();
+  }
 
-  useEffect(() => {
-    const b = box.current;
-    return () => {
-      void flush().finally(() => unsaved.delete(b));
-    };
-  }, [flush]);
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => { this.listeners.delete(fn); };
+  };
+  firstConflict = () => this.conflict;
+}
 
-  return { value, change, flush, status };
+export function discardBookFields(novelId: string, target?: { chapterId: string } | { volumeId: string }) {
+  const forms = pending.get(novelId);
+  if (!forms) return;
+  if (!target) {
+    for (const group of forms.groups) group.discard();
+  } else if ("chapterId" in target) {
+    forms.brief.discard(target.chapterId);
+    forms.chapter.discard(target.chapterId);
+  } else {
+    forms.volume.discard(target.volumeId);
+    forms.outline.discard(target.volumeId);
+  }
+}
+
+export const Forms = createContext<BookForms | null>(null);
+export const useBookForms = () => useContext(Forms)!;
+
+export function useNewBookForms(novelId: string) {
+  const [forms] = useState(() => pending.get(novelId) ?? new BookForms(novelId));
+  useEffect(() => () => {
+    for (const group of forms.groups) if (group.size) void group.flush();
+  }, [forms]);
+  return forms;
+}
+
+/** 保存时只核对当前字段。若有冲突，让缓存跟随服务器，编辑中的文字留在队列里。 */
+export async function saveMaterial<T extends string | ChapterBrief>(
+  path: string, field: "summary" | "outline" | "brief", value: T, base: T, accept: (value: T) => void,
+) {
+  try {
+    await api("PATCH", path, { [field]: value, base: { [field]: base } });
+  } catch (error) {
+    if (error instanceof ApiFailure && error.code === "material_changed" && error.data.field === field) {
+      const current = error.data.current as T;
+      accept(current);
+      throw new FieldConflict(current, error.message);
+    }
+    throw error;
+  }
+  accept(value);
+}
+
+export function useAutosave<T>(group: PendingFields<T>, id: string, initial: T, save: SaveField<T>) {
+  // 字段的保存函数只依赖作品和目标编号，切换目标时才换队列。
+  const field = useMemo(() => group.open(id, initial, save), [group, id]);
+  const state = useSyncExternalStore(field.subscribe, field.state);
+  useEffect(() => field.receive(initial), [field, initial]);
+  useEffect(() => () => { void field.flush(); }, [field]);
+  return { ...state, change: field.change, flush: field.flush, resolve: field.resolve };
 }

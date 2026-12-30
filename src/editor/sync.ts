@@ -44,7 +44,13 @@ export class ChapterSync {
   }
 
   get dirty() {
-    return this.body !== this.savedBody;
+    // 断网时的中间稿可能已到服务器。即使本机撤销回原文，也要带版本号再核实一次。
+    return this.body !== this.savedBody || this.attempted.size > 0;
+  }
+
+  /** 保存途中改回原文时，先前的请求仍可能把服务器改成中间稿。 */
+  get pending() {
+    return this.dirty || this.pushing !== null || this.state.kind === "conflict";
   }
 
   subscribe = (fn: () => void) => {
@@ -93,7 +99,7 @@ export class ChapterSync {
     try {
       do {
         this.localAgain = false;
-        if (this.dirty) await putDraft({ chapterId: this.chapterId, body: this.body, baseVersion: this.version });
+        if (this.dirty || this.state.kind === "conflict") await putDraft({ chapterId: this.chapterId, body: this.body, baseVersion: this.version });
         else await dropDraft(this.chapterId);
       } while (this.localAgain);
     } catch (error) {
@@ -112,10 +118,10 @@ export class ChapterSync {
   /** 立刻同步。返回是否已经和服务器一致 */
   async flush(): Promise<boolean> {
     clearTimeout(this.timer);
-    while (this.dirty) {
+    while (this.pending) {
       const before = this.failures;
       await this.push();
-      if (this.dirty && (this.failures > before || this.state.kind === "conflict")) return false;
+      if (this.state.kind === "conflict" || (this.dirty && this.failures > before)) return false;
     }
     return true;
   }
@@ -151,6 +157,7 @@ export class ChapterSync {
           return;
         }
         this.set({ kind: "conflict", theirs });
+        void this.writeLocal();
         return;
       }
       this.failures++;
@@ -159,6 +166,7 @@ export class ChapterSync {
         this.schedule(15_000);
       } else if (error instanceof ApiFailure && (error.status === 0 || error.status >= 500)) {
         this.attempted.add(body);
+        void this.writeLocal();
         this.set({ kind: "offline" });
         this.schedule(RETRY[Math.min(this.failures, RETRY.length) - 1]!);
       } else {
@@ -195,9 +203,10 @@ export class ChapterSync {
     await api("POST", `/chapters/${this.chapterId}/snapshots`, { reason: "conflict", body: keep === "mine" ? theirs.body : mine });
     this.version = theirs.version;
     this.savedBody = theirs.body;
+    this.attempted.clear();
     if (keep === "theirs") this.body = theirs.body;
-    void this.writeLocal();
     this.set(this.dirty ? { kind: "dirty" } : { kind: "saved" });
+    void this.writeLocal();
     this.onSaved(theirs.body, theirs.version, countProse(theirs.body));
     if (this.dirty) await this.push();
   }
@@ -225,7 +234,7 @@ async function openOnce(chapterId: string, load: Load, onSaved: OnSaved): Promis
   if (existing) {
     if (existing.state.kind === "conflict") return existing;
     await Promise.race([existing.flush(), new Promise((r) => setTimeout(r, 1500))]);
-    if (existing.dirty) return existing;
+    if (existing.pending) return existing;
   }
   const detail = await load();
   const sync = new ChapterSync(chapterId, detail.draft, detail.chapter.version, (b, v, w) => onSaved(chapterId, b, v, w));
@@ -250,7 +259,8 @@ async function openOnce(chapterId: string, load: Load, onSaved: OnSaved): Promis
   return sync;
 }
 
-export const unsyncedChapters = () => [...open.values()].filter((s) => s.dirty).length;
+export const pendingChapters = () => [...open.values()].filter((s) => s.pending);
+export const unsyncedChapters = () => pendingChapters().length;
 
 window.addEventListener("online", () => open.forEach((s) => s.retryNow()));
 document.addEventListener("visibilitychange", () => {

@@ -29,11 +29,24 @@ function flatten(doc: PMNode) {
 const flat = (doc: PMNode, from: number, to: number) => doc.textBetween(from, to, "\n", "\n");
 const CONTEXT = 120;
 
+/** 从光标附近取文档片段。空段和格式会影响长度，不够再向外扩，避免每次序列化整章。 */
+function nearby(doc: PMNode, at: number, side: "before" | "after", max: number, render: typeof flat): string {
+  const before = side === "before";
+  const available = before ? at : doc.content.size - at;
+  for (let width = max + 16; ; width *= 2) {
+    const size = Math.min(available, width);
+    const text = before ? render(doc, at - size, at) : render(doc, at, at + size);
+    if (size === available || text.length >= max + 8) {
+      return before ? text.slice(-max).replace(/^[\uDC00-\uDFFF]/, "") : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+    }
+  }
+}
+
 export function anchorAt(doc: PMNode, from: number, to: number, version: number): JobAnchor {
   return {
     from, to, version,
-    before: flat(doc, 0, from).slice(-CONTEXT),
-    after: flat(doc, to, doc.content.size).slice(0, CONTEXT),
+    before: nearby(doc, from, "before", CONTEXT, flat),
+    after: nearby(doc, to, "after", CONTEXT, flat),
     original: flat(doc, from, to),
   };
 }
@@ -172,8 +185,12 @@ export function moveSpots(editor: Editor, message: Message) {
 
 /** 光标前、选中、光标后的正文，给模型当上下文 */
 export function around(doc: PMNode, from: number, to: number) {
-  const prose = (a: number, b: number) => (a < b ? serializeProse(docToBlocks(doc.slice(a, b, true).content)) : "");
-  return { before: prose(0, from).slice(-9000), selection: prose(from, to), after: prose(to, doc.content.size).slice(0, 900) };
+  const prose = (d: PMNode, a: number, b: number) => (a < b ? serializeProse(docToBlocks(d.slice(a, b, true).content)) : "");
+  return {
+    before: nearby(doc, from, "before", 9000, prose),
+    selection: prose(doc, from, to),
+    after: nearby(doc, to, "after", 900, prose),
+  };
 }
 
 const isBlank = (doc: PMNode) => doc.childCount === 1 && doc.firstChild!.isTextblock && doc.firstChild!.content.size === 0;

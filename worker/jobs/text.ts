@@ -1,5 +1,6 @@
 /** 模型写不出更多内容时按约定输出的记号，不会进正文 */
 export const DONE_MARK = "[[完]]";
+export const RESUME_ASK = "上面写到一半停住了。从最后一句之后另起一段接着写完，不要重复已有的文字，也不要解释。";
 
 const SENTENCE_END = /[。！？…”』」）!?~～.]["”』」）]?\s*$/;
 
@@ -20,3 +21,12 @@ export function trimToSeam(text: string): string {
 
 /** 两段文字之间保证空一行 */
 export const joinText = (text: string) => (text.trim() ? `${text.trimEnd()}\n\n` : "");
+
+export const segmentWords = (total: number, count: number) => Math.max(100, Math.round(total / count / 50) * 50);
+
+/** 逐段写时追加的指令，预览和实际调用共用。 */
+export function segmentAsk(points: string[], targetWords: number | null, i: number) {
+  const each = targetWords ? segmentWords(targetWords, points.length) : null;
+  const end = i === points.length - 1 ? "这是最后一段，写到章末该停的地方。" : "写完这一条就停，不要写后面的要点，也不要收尾。";
+  return `现在只写第 ${i + 1} 条要点：${points[i]}\n${each ? `约 ${each} 字。` : ""}${end}只输出这一段正文。`;
+}

@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { Job, JobEvent, JobPhase, JobStatus } from "../../shared/types";
+import type { JobEvent, JobPhase, JobResult, JobStatus } from "../../shared/types";
 import { api, ApiFailure } from "../api";
 import { queryClient } from "../data";
 
@@ -11,6 +11,7 @@ export type FeedState = {
   ended: { status: JobStatus; error: string | null } | null;
 };
 const EMPTY: FeedState = { text: "", phase: "connecting", since: 0, note: "", ended: null };
+const resultOf = (id: string) => api<JobResult>("GET", `/jobs/${id}?view=result`);
 
 /**
  * 一个任务的实时进度。多处订阅只开一条连接；断线由浏览器自动重连，
@@ -31,7 +32,14 @@ class Feed {
     this.open();
     return () => {
       this.listeners.delete(fn);
-      if (this.listeners.size === 0) this.timer = setTimeout(() => this.close(), 2000);
+      if (this.listeners.size) return;
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => {
+        if (this.listeners.size) return;
+        this.close();
+        // 不让批量写摘要的每章结果常驻内存。仍在跑的任务可重新订阅。
+        if (feeds.get(this.jobId) === this) feeds.delete(this.jobId);
+      }, 2000);
     };
   };
   getState = () => this.state;
@@ -42,7 +50,7 @@ class Feed {
   }
 
   private open() {
-    if (this.source || this.state.ended) return;
+    if (this.source || this.state.ended || !this.listeners.size) return;
     const source = new EventSource(`/api/jobs/${this.jobId}/events?from=${this.state.text.length}`);
     this.source = source;
     source.onmessage = (message) => {
@@ -80,7 +88,7 @@ class Feed {
 
   private async recover() {
     try {
-      const job = await api<Job>("GET", `/jobs/${this.jobId}`);
+      const job = await resultOf(this.jobId);
       if (job.status !== "running") {
         this.set({ text: job.text ?? "" });
         this.end({ status: job.status, error: job.error });
@@ -98,7 +106,7 @@ class Feed {
   private end(ended: NonNullable<FeedState["ended"]>) {
     this.close();
     this.set({ ended });
-    refreshJobs();
+    refreshJobs(this.jobId);
   }
 }
 
@@ -117,7 +125,7 @@ export function useFeed(jobId: string | null): FeedState {
 }
 
 /** 等一个任务结束，返回最终结果 */
-export function waitForJob(jobId: string): Promise<Job> {
+export function waitForJob(jobId: string): Promise<JobResult> {
   const feed = feedOf(jobId);
   return new Promise((resolve, reject) => {
     let done = false;
@@ -125,14 +133,18 @@ export function waitForJob(jobId: string): Promise<Job> {
       if (done || !feed.state.ended) return;
       done = true;
       setTimeout(() => stop());
-      api<Job>("GET", `/jobs/${jobId}`).then(resolve, reject);
+      resultOf(jobId).then(resolve, reject);
     };
     const stop = feed.subscribe(check);
     check();
   });
 }
 
-export function refreshJobs() {
-  void queryClient.invalidateQueries({ queryKey: ["pending"] });
+export function refreshJobs(endedId?: string) {
+  // 写摘要、检查或别章的任务结束时，不必再下载当前章节的全部待定稿。
+  void queryClient.invalidateQueries({
+    queryKey: ["pending"],
+    predicate: ({ state }) => !endedId || !Array.isArray(state.data) || state.data.some((job) => job.id === endedId),
+  });
   void queryClient.invalidateQueries({ queryKey: ["jobs"] });
 }

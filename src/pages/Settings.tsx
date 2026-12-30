@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { DEFAULT_TEMPLATES, PLACEHOLDERS } from "../../shared/templates";
 import { type Action, ACTION_LABELS, type AuthorSettings, type Effort, HELPER_ACTIONS, type Limits, PROSE_ACTIONS, type ProseAction } from "../../shared/types";
 import { api, errorText } from "../api";
@@ -97,23 +97,31 @@ function DefaultRow({ action }: { action: Action }) {
   );
 }
 
+function useSaveSettings() {
+  return useMutation({
+    scope: { id: "author-settings" },
+    mutationFn: (patch: Partial<AuthorSettings>) => api<AuthorSettings>("PATCH", "/author-settings", patch),
+    onSuccess: (result) => {
+      queryClient.setQueryData(["author-settings"], result);
+      void queryClient.invalidateQueries({ queryKey: ["context"] });
+    },
+    onError: (error) => {
+      toast(errorText(error), { tone: "error" });
+      void queryClient.invalidateQueries({ queryKey: ["author-settings"] });
+    },
+  });
+}
+
 function ContextBudget() {
   const settings = useAuthorSettings();
+  const update = useSaveSettings();
   if (!settings.data) return null;
-  const save = async (contextBudget: number) => {
-    try {
-      queryClient.setQueryData(["author-settings"], await api<AuthorSettings>("PATCH", "/author-settings", { contextBudget }));
-      void queryClient.invalidateQueries({ queryKey: ["context"] });
-      toast("已保存");
-    } catch (error) {
-      toast(errorText(error), { tone: "error" });
-      void settings.refetch();
-    }
-  };
+  const save = (patch: Partial<AuthorSettings>) => update.mutate(patch, { onSuccess: () => toast("已保存") });
   return (
     <section className="after">
       <div className="page-head"><h2>带多少前情和设定</h2></div>
-      <NumberField label="每次最多带多少（token）" hint="带得越多越连贯，也越花钱。1 万 token 大约 7 千多字" value={settings.data.contextBudget} min={4000} max={1_000_000} step={1000} onSave={(n) => save(Math.round(n))} />
+      <NumberField label="每次最多带多少（token）" hint="带得越多，花费越高。1 万 token 大约 7 千多字。实际还受模型上限约束。" value={settings.data.contextBudget} min={4000} max={1_000_000} step={1000} onSave={(n) => save({ contextBudget: Math.round(n) })} />
+      <NumberField label="最近带几章原文" hint="可选 1 到 10 章，默认 3 章。预算不够时，较早的章先换回摘要。" value={settings.data.recentChapters} min={1} max={10} step={1} onSave={(n) => save({ recentChapters: Math.round(n) })} />
     </section>
   );
 }
@@ -125,24 +133,21 @@ function Templates() {
   const settings = useAuthorSettings();
   const [action, setAction] = useState<ProseAction>("chapter");
   const [drafts, setDrafts] = useState<Partial<Record<ProseAction, string>>>({});
-  const [busy, setBusy] = useState(false);
+  const update = useSaveSettings();
+  const busy = update.isPending;
   if (!settings.data) return null;
   const saved = settings.data.templates;
   const value = drafts[action] ?? (saved[action] || DEFAULT_TEMPLATES[action]);
   const changed = value !== (saved[action] || DEFAULT_TEMPLATES[action]);
   const missing = !value.includes(`{{${REQUIRED[action]}}}`);
-  const save = async (text: string) => {
-    setBusy(true);
-    try {
-      queryClient.setQueryData(["author-settings"], await api<AuthorSettings>("PATCH", "/author-settings", { templates: { ...saved, [action]: text === DEFAULT_TEMPLATES[action] ? "" : text } }));
-      setDrafts({ ...drafts, [action]: undefined });
-      void queryClient.invalidateQueries({ queryKey: ["context"] });
-      toast(text === DEFAULT_TEMPLATES[action] ? "已改回默认模板" : "模板已保存");
-    } catch (error) {
-      toast(errorText(error), { tone: "error" });
-    } finally {
-      setBusy(false);
-    }
+  const save = (text: string) => {
+    const reset = text === DEFAULT_TEMPLATES[action];
+    update.mutate({ templates: { [action]: reset ? "" : text } }, {
+      onSuccess: () => {
+        setDrafts((current) => current[action] === drafts[action] ? { ...current, [action]: undefined } : current);
+        toast(reset ? "已改回默认模板" : "模板已保存");
+      },
+    });
   };
   return (
     <>
@@ -155,7 +160,7 @@ function Templates() {
         <p className="hint">可以用的占位符：{PLACEHOLDERS.map((p) => `{{${p}}}`).join(" ")}</p>
         {missing && <p className="field-error" role="alert">不能少了 {`{{${REQUIRED[action]}}}`}，否则模型看不到要处理的内容。</p>}
         <div className="dialog-actions">
-          <Button disabled={!saved[action] && !changed} onClick={() => void save(DEFAULT_TEMPLATES[action])}>恢复默认</Button>
+          <Button disabled={busy || (!saved[action] && !changed)} onClick={() => void save(DEFAULT_TEMPLATES[action])}>恢复默认</Button>
           <Button kind="primary" busy={busy} disabled={!changed || missing} onClick={() => void save(value)}>保存模板</Button>
         </div>
     </>

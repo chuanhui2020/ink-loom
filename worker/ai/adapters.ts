@@ -206,14 +206,14 @@ async function* streamOpenAI(model: ModelSnapshot, apiKey: string, request: Mode
   if (!ended && !signal.aborted) throw new ModelError("transient", "连接在写完之前断开了");
 }
 
-export type DiscoveredModel = { modelName: string; label: string; contextWindow?: number; maxOutput?: number; input?: number; output?: number };
+export type DiscoveredModel = { modelName: string; label: string; contextWindow?: number; maxInput?: number; maxOutput?: number; input?: number; output?: number };
 
 /** 向供应商要模型列表。能拿到多少参数取决于各家返回什么 */
 export async function listModels(model: Pick<ModelSnapshot, "protocol" | "baseUrl">, apiKey: string, reply = noReply()): Promise<DiscoveredModel[]> {
   const found: DiscoveredModel[] = [];
   if (model.protocol === "anthropic") {
     for await (const m of anthropicClient(model, apiKey, reply).models.list({ limit: 100 })) {
-      found.push({ modelName: m.id, label: m.display_name, contextWindow: m.max_input_tokens ?? undefined, maxOutput: m.max_tokens ?? undefined });
+      found.push({ modelName: m.id, label: m.display_name, contextWindow: m.max_input_tokens ?? undefined, maxInput: m.max_input_tokens ?? undefined, maxOutput: m.max_tokens ?? undefined });
       if (found.length >= 500) break;
     }
     return found;

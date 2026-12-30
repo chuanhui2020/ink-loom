@@ -28,7 +28,7 @@ const gptPrice = (input: number, cacheRead: number, output: number): ModelPrice 
   long: { above: 272_000, input: input * 2, output: output * 1.5, cacheRead: cacheRead * 2, cacheWrite: input * 2.5 },
 });
 
-const ASTRA: ModelPreset = { modelName: "gpt-6.3-astra", label: "GPT-6.3 Astra", note: "最强，也最贵", caps: gpt("always"), price: gptPrice(8, 0.4, 40) };
+const ASTRA: ModelPreset = { modelName: "gpt-6.3-astra", label: "GPT-6.3 Astra", note: "最强，也最贵", caps: { ...gpt("always"), maxInput: 922_000 }, price: gptPrice(8, 0.4, 40) };
 
 /** 填的人可能只粘贴域名，也可能粘贴完整的接口地址，统一成 SDK 要的 https://…/v1 */
 export function relayBaseUrl(address: string): string {

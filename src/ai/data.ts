@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import {
-  type Action, type ActionDefault, type AuthorSettings, type BibleEntry, type GenerateInput, HELPER_ACTIONS, type Job, type ModelOption, type ModelParams,
+  type Action, type ActionDefault, type AuthorSettings, type BibleEntry, type GenerateInput, HELPER_ACTIONS, type Job, type ModelOption, type ModelParams, type TrayJob,
 } from "../../shared/types";
 import { api, ApiFailure, errorText } from "../api";
 import { queryClient } from "../data";
@@ -26,7 +26,7 @@ export const usePending = (chapterId: string) =>
 export const useNovelJobs = (novelId: string) =>
   useQuery({
     queryKey: ["jobs", novelId],
-    queryFn: () => api<Job[]>("GET", `/novels/${novelId}/jobs`),
+    queryFn: () => api<TrayJob[]>("GET", `/novels/${novelId}/jobs?view=tray`),
     staleTime: 5000,
     refetchInterval: (query) => (query.state.data?.some((j) => j.status === "running") ? 5000 : false),
   });
@@ -65,9 +65,9 @@ export function useActionModel(action: Action) {
 }
 
 /** 要用到模型的请求。选中的模型刚被管理员撤下时，把手里的列表也更新掉，下一次就能选对 */
-export async function askModel<T = Job>(path: string, input: unknown): Promise<T> {
+export async function askModel<T = Job>(path: string, input: unknown, signal?: AbortSignal): Promise<T> {
   try {
-    return await api<T>("POST", path, input);
+    return await api<T>("POST", path, input, { signal });
   } catch (error) {
     if (error instanceof ApiFailure && error.code === "model_gone") {
       void queryClient.invalidateQueries({ queryKey: ["models"] });
@@ -87,13 +87,13 @@ export function addPending(chapterId: string, job: Job) {
   void queryClient.invalidateQueries({ queryKey: ["jobs"] });
 }
 
-/** 辅助动作：发起、等它写完、拿到文字。失败时抛出说明 */
-export async function runHelper(path: string, input: Partial<GenerateInput>): Promise<string> {
+/** 等辅助动作完成，保留任务编号以便从结果查看当时的清单。 */
+export async function runHelper(path: string, input: Partial<GenerateInput>) {
   const job = await askModel(path, input);
   void queryClient.invalidateQueries({ queryKey: ["jobs"] });
   const done = job.status === "running" ? await waitForJob(job.id) : job;
   if (done.status !== "done" || !done.text?.trim()) throw new Error(done.error ?? "没有写出内容，请再试一次");
-  return done.text;
+  return { id: done.id, text: done.text, summaryResult: done.summaryResult };
 }
 
 export async function settleJob(jobId: string, disposition: "accepted" | "discarded" | "pending") {

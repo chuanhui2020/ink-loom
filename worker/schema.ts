@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type {
   Action, ActionDefault, BibleKind, ChapterBrief, Disposition, FailureKind, FailureOutcome, FailureSource, JobAnchor, JobStatus, ModelCaps, ModelParams,
-  ModelPrice, NovelSettings, Protocol, Region, Role, SnapshotReason, AuthorSettings, Usage,
+  ModelPrice, NovelSettings, Protocol, Region, Role, SnapshotReason, AuthorSettings, JobUsage, StoryChange, SummaryResult,
 } from "../shared/types";
 import type { ContextManifest, ModelSnapshot } from "./ai/types";
 
@@ -130,6 +130,9 @@ export const volumes = sqliteTable(
     summary: text("summary").notNull().default(""),
     summaryEdited: integer("summary_edited", { mode: "boolean" }).notNull().default(false),
     summaryAt: integer("summary_at"),
+    /** 卷内的章节、顺序变动或章摘要被移除时递增。旧卷摘要保留给作者核对，版本一致才可用于后文。 */
+    orderVersion: integer("order_version").notNull().default(0),
+    summaryOrderVersion: integer("summary_order_version").notNull().default(0),
   },
   (t) => [index("volumes_novel").on(t.novelId, t.position)],
 );
@@ -158,6 +161,13 @@ export const chapters = sqliteTable(
   },
   (t) => [index("chapters_novel").on(t.novelId), index("chapters_volume").on(t.volumeId, t.position)],
 );
+
+/** 一章一行。按目录顺序回放；revision 防止并发生成盖掉手改的记录。 */
+export const chapterStory = sqliteTable("chapter_story", {
+  chapterId: text("chapter_id").primaryKey().references(() => chapters.id, { onDelete: "cascade" }),
+  revision: integer("revision").notNull(),
+  changes: text("changes", { mode: "json" }).$type<StoryChange[]>().notNull(),
+});
 
 /** 正文和章节信息分开放，列目录时不用读正文 */
 export const chapterBodies = sqliteTable("chapter_bodies", {
@@ -251,11 +261,12 @@ export const generationJobs = sqliteTable(
     manifest: text("manifest", { mode: "json" }).$type<ContextManifest>().notNull(),
     anchor: text("anchor", { mode: "json" }).$type<JobAnchor>(),
     status: text("status").$type<JobStatus>().notNull(),
+    summaryResult: text("summary_result").$type<SummaryResult>(),
     disposition: text("disposition").$type<Disposition>().notNull(),
     text: text("text").notNull().default(""),
     wordCount: integer("word_count").notNull().default(0),
     targetWords: integer("target_words"),
-    usage: text("usage", { mode: "json" }).$type<Usage>().notNull(),
+    usage: text("usage", { mode: "json" }).$type<JobUsage>().notNull(),
     usageEstimated: integer("usage_estimated", { mode: "boolean" }).notNull().default(false),
     costMicros: integer("cost_micros").notNull().default(0),
     error: text("error"),

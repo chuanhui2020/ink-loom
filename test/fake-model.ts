@@ -25,9 +25,33 @@ type Script = { text: string; reason: "stop" | "length" | "refusal"; cut?: boole
 function script(model: string, call: number, prompt: string, last: string): Script {
   const target = Number((/全章约 (\d+) 字/.exec(last) ?? /约 (\d+) 字/.exec(last))?.[1] ?? 200);
   const ok = (text: string, more: Partial<Script> = {}): Script => ({ text, reason: "stop", ...more });
+  if (last.includes("方便逐字查找的短词")) {
+    if (model === "fake-keyword-error") return ok("", { status: 503, message: "temporarily unavailable" });
+    if (model === "fake-slow-keywords") return ok("铜针", { think: 500 });
+    return ok(model === "fake-no-keywords" ? "无" : "铜针\n失物匣\n铜针");
+  }
+  if (last.includes("【故事变化】")) {
+    const summary = "沈砚雨夜赴约，收到一封带旧印的信；印主十年前已死。结尾停在她的指尖碰到火漆。";
+    const character = prompt.match(/([\w-]+) \| 沈砚 \|/)?.[1];
+    const thread = prompt.match(/([\w-]+) \| [^\n|]+ \| 旧印是谁的？/)?.[1];
+    const existing = prompt.match(/本章上次记录的伏笔[^\n]*\n([\w-]+) \| /)?.[1];
+    const changes = {
+      characters: character ? [{ id: character, text: last.includes("养伤") ? "左手已经痊愈。" : "左手刚被刀划伤。" }] : [],
+      planted: last.includes("埋下旧印") ? [{ id: existing ?? "", text: model === "fake-reword" ? "这枚旧印原本属于谁？" : "旧印是谁的？" }] : [],
+      resolved: thread && last.includes("解开旧印") ? [thread] : [],
+    };
+    if (model === "fake-json-summary") return ok(JSON.stringify({ summary, ...changes }));
+    if (model === "fake-no-summary") return ok(JSON.stringify(changes));
+    const json = model === "fake-bad-story" ? "{broken" : JSON.stringify(changes);
+    return ok(`${summary}\n【故事变化】\n${json}`, { delay: model === "fake-slow" ? 120 : 10 });
+  }
   if (/只输出摘要|只输出这几行|没有发现问题/.test(last)) {
     if (last.includes("只输出摘要")) return ok("沈砚雨夜赴约，收到一封带旧印的信；印主十年前已死。结尾停在她的指尖碰到火漆。", { delay: model === "fake-slow" ? 400 : 20 });
-    if (last.includes("没有发现问题")) return ok("- 第 2 条要点里沈砚用左手拔刀，但设定写他左手已废。", { delay: 20 });
+    if (last.includes("没有发现问题")) {
+      const evidence = prompt.match(/【回查原文：《([^》]+)》】\n[^\n]*匣子里只有七枚铜针/);
+      if (evidence && last.includes("八枚铜针")) return ok(`- 《${evidence[1]}》里匣子只有七枚铜针，与本章八枚铜针矛盾。`);
+      return ok("- 第 2 条要点里沈砚用左手拔刀，但设定写他左手已废。", { delay: 20 });
+    }
     return ok("- 沈砚冒雨赶到旧宅，发现约他的人不是写信的人\n- 两人对质，得知旧印重新出现\n- 有人在外窥探，沈砚追出去扑了空\n- 回来时信已经不见了", { delay: 20 });
   }
   switch (model) {
@@ -42,7 +66,7 @@ function script(model: string, call: number, prompt: string, last: string): Scri
     case "fake-late-error": return ok(prose(target), { cut: true, late: "upstream stream error" });
     case "fake-auth": return ok("", { status: 401, message: "invalid api key" });
     case "fake-region": return ok("", { status: 403, message: "Country, region, or territory not supported" });
-    case "fake-hang": return ok(prose(1500), { delay: 200 });
+    case "fake-hang": return ok(prose(60), { delay: 100 });
     default: return ok(prose(target), { delay: prompt.length > 0 && model === "fake-novel" ? 25 : 0, think: model === "fake-novel" ? 800 : 0 });
   }
 }
@@ -74,13 +98,14 @@ export async function fakeModel(request: Request): Promise<Response> {
   seen.push({ path: url.pathname, key, body, protocol });
   const call = seen.filter((s) => s.key === key && s.body.model === body.model).length;
   const messages = body.messages as { role: string; content: string }[];
-  const plan = script(body.model, call, messages.map((m) => m.content).join(""), messages[messages.length - 1]!.content);
+  const system = Array.isArray(body.system) ? body.system.map((s) => s.text).join("\n") : "";
+  const plan = script(body.model, call, system + messages.map((m) => m.content).join(""), messages[messages.length - 1]!.content);
   if (plan.status) return json({ type: "error", error: { type: "error", message: plan.message } }, plan.status);
 
   // 有的中转站状态码写着 200，内容却是报错
   if (body.model === "fake-json-error") return json({ error: { code: 400, message: "model is not available in this group" } });
 
-  const usage = { input: messages.reduce((n, m) => n + m.content.length, 0), output: plan.text.length };
+  const usage = { input: system.length + messages.reduce((n, m) => n + m.content.length, 0), output: plan.text.length };
   const enc = new TextEncoder();
   let stopped = false;
   const stream = new ReadableStream<Uint8Array>({
@@ -109,7 +134,8 @@ export async function fakeModel(request: Request): Promise<Response> {
           else chunk({ content: text });
           if (plan.delay) await sleep(plan.delay);
         }
-        if (stopped) return;
+        // 挂起测试只写出一小段就保持连接，等待客户端取消或重启，不让定时器在测试结束后继续写。
+        if (stopped || body.model === "fake-hang") return;
         if (plan.late) send({ type: "error", error: { type: "upstream_error", message: plan.late } });
         if (plan.cut) return controller.close();
         if (protocol === "anthropic") {
@@ -118,7 +144,10 @@ export async function fakeModel(request: Request): Promise<Response> {
           send({ type: "message_stop" });
         } else {
           chunk({}, plan.reason === "refusal" ? "content_filter" : plan.reason);
-          send({ id: "c", object: "chat.completion.chunk", created: 0, model: body.model, choices: [], usage: { prompt_tokens: usage.input, completion_tokens: usage.output, total_tokens: usage.input + usage.output } });
+          const partial = body.model === "fake-partial-usage" && call === 1;
+          send({ id: "c", object: "chat.completion.chunk", created: 0, model: body.model, choices: [], usage: {
+            prompt_tokens: partial ? undefined : usage.input, completion_tokens: usage.output, total_tokens: partial ? undefined : usage.input + usage.output,
+          } });
           controller.enqueue(enc.encode("data: [DONE]\n\n"));
         }
         controller.close();

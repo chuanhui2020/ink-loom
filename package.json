@@ -15,6 +15,7 @@
     "test": "npm run test:unit && npm run test:worker",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:worker": "vitest run --config vitest.worker.config.ts",
+    "test:recall": "vitest run --config vitest.worker.config.ts --mode recall --reporter=verbose --silent=false",
     "db:generate": "drizzle-kit generate",
     "db:migrate:local": "wrangler d1 migrations apply ink-loom --local",
     "db:migrate:remote": "wrangler d1 migrations apply ink-loom --remote",

@@ -15,6 +15,7 @@ const ModelBody = z.object({
   label: z.string().trim().min(1, "请填写显示名").max(80),
   caps: z.object({
     contextWindow: z.number().int().min(4000).max(20_000_000),
+    maxInput: z.number().int().positive().max(20_000_000).optional(),
     maxOutput: z.number().int().min(500).max(2_000_000),
     thinking: z.enum(["none", "optional", "always"]),
     efforts: z.array(z.enum(EFFORTS)),

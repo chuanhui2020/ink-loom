@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
+import { ContextOverflow } from "./ai/budget";
 import { authRoutes, requireAuthor, requireUser } from "./auth";
 import { ApiError, type AppEnv } from "./lib";
 import { readerRoutes } from "./reader";
@@ -9,6 +10,7 @@ import { chapterRoutes } from "./routes/chapters";
 import { jobRoutes } from "./routes/jobs";
 import { modelRoutes } from "./routes/models";
 import { novelRoutes } from "./routes/novels";
+import { storyRoutes } from "./routes/story";
 
 export { GenerationJob } from "./jobs/runner";
 
@@ -30,6 +32,7 @@ const api = new Hono<AppEnv>()
   .route("/", novelRoutes)
   .route("/", chapterRoutes)
   .route("/", bibleRoutes)
+  .route("/", storyRoutes)
   .route("/", modelRoutes)
   .route("/", jobRoutes)
   .all("*", () => {
@@ -51,6 +54,7 @@ const app = new Hono<AppEnv>()
   .route("/api", api)
   .route("/n", readerRoutes)
   .onError((error, c) => {
+    if (error instanceof ContextOverflow) return c.json({ code: "context_overflow", message: error.message }, 400);
     if (error instanceof ApiError) {
       return c.json({ code: error.code, message: error.message, ...error.extra }, error.status);
     }

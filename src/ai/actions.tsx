@@ -1,19 +1,19 @@
 import type { Editor } from "@tiptap/core";
 import { type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { countWords } from "../../shared/prose";
-import { ACTION_LABELS, type GenerateInput, type Job, type ProseAction } from "../../shared/types";
+import { ACTION_LABELS, type GenerateInput, type Job } from "../../shared/types";
 import { errorText } from "../api";
 import type { ChapterSync } from "../editor/sync";
 import { Button, toast, useStored } from "../ui";
-import { startJob, useActionModel } from "./data";
+import { type BriefEditor, useFlushMaterials } from "./brief";
+import { pickModel, startJob, useActionDefaults, useActionModel } from "./data";
 import { holdId } from "./Drafts";
 import { ModelPicker, NoModel } from "./ModelPicker";
+import type { Picks } from "./picks";
 import { anchorAt, around, moveSpots, spotsOf } from "./placement";
 
-export type Picks = { pins: string[]; excludes: string[] };
-
 /** 对光标或选中处发起一次生成。等接口返回期间先占住位置，这时继续改稿也不会错位 */
-export async function generateHere(editor: Editor, chapterId: string, sync: ChapterSync, input: Pick<GenerateInput, "action" | "instruction" | "words"> & Picks): Promise<Job> {
+async function generateHere(editor: Editor, chapterId: string, sync: ChapterSync, flush: BriefEditor["flush"], input: Pick<GenerateInput, "action" | "instruction" | "words" | "modelId" | "params"> & Picks): Promise<Job | null> {
   const { doc, selection } = editor.state;
   const from = selection.from;
   const to = input.action === "continue" ? selection.from : selection.to;
@@ -22,23 +22,27 @@ export async function generateHere(editor: Editor, chapterId: string, sync: Chap
   const hold = holdId();
   moveSpots(editor, { put: { [hold]: { anchor, at: { from, to } } } });
   try {
+    if (!(await flush()) || editor.isDestroyed) return null;
     const job = await startJob(chapterId, { ...input, before, after, ...(input.action === "continue" ? {} : { selection: text }), anchor });
+    if (editor.isDestroyed) return null;
     const spot = spotsOf(editor.state).get(hold);
     moveSpots(editor, { put: { [job.groupId]: { anchor, at: spot && !spot.lost ? { from: spot.from, to: spot.to } : undefined } }, drop: [hold] });
     return job;
-  } catch (error) {
-    if (!editor.isDestroyed) moveSpots(editor, { drop: [hold] });
-    throw error;
+  } finally {
+    if (!editor.isDestroyed && spotsOf(editor.state).has(hold)) moveSpots(editor, { drop: [hold] });
   }
 }
 
-const SELECTION_ACTIONS: ProseAction[] = ["rewrite", "polish", "expand", "condense"];
+export const SELECTION_ACTIONS = ["rewrite", "polish", "expand", "condense"] as const;
+type SelectionAction = (typeof SELECTION_ACTIONS)[number];
 
 /** 选中文字后出现的工具条 */
-export function SelectionBar({ editor, chapterId, sync, picks }: { editor: Editor; chapterId: string; sync: ChapterSync; picks: Picks }) {
+export function SelectionBar({ editor, chapterId, sync, picks, instruction, setInstruction }: {
+  editor: Editor; chapterId: string; sync: ChapterSync; picks: Picks; instruction: string; setInstruction: (value: string) => void;
+}) {
   const [box, setBox] = useState<{ top: number; bottom: number; left: number; words: number } | null>(null);
-  const [instruction, setInstruction] = useState("");
-  const [busy, setBusy] = useState<ProseAction | null>(null);
+  const [busy, setBusy] = useState<SelectionAction | null>(null);
+  const flush = useFlushMaterials();
   const bar = useRef<HTMLDivElement>(null);
   const dismissed = useRef("");
   const pressing = useRef(false);
@@ -102,17 +106,21 @@ export function SelectionBar({ editor, chapterId, sync, picks }: { editor: Edito
     el.style.transform = `translate(${Math.round(Math.min(Math.max(8, box.left - w / 2), innerWidth - w - 8))}px, ${Math.round(top)}px)`;
   });
 
-  const { model, ready } = useActionModel("rewrite");
+  const { model, models, ready } = useActionModel("rewrite");
+  const defaults = useActionDefaults();
   if (!box) return null;
   const dismiss = () => {
     const { from, to } = editor.state.selection;
     dismissed.current = `${from}-${to}`;
     setBox(null);
   };
-  const run = async (action: ProseAction) => {
+  const run = async (action: SelectionAction) => {
+    if (busy || !ready) return;
     setBusy(action);
     try {
-      await generateHere(editor, chapterId, sync, { action, instruction: instruction.trim() || undefined, ...picks });
+      const chosen = pickModel(models, defaults.data ?? [], action);
+      const job = await generateHere(editor, chapterId, sync, flush, { action, instruction: instruction.trim() || undefined, modelId: chosen.model?.id, params: chosen.params, ...picks });
+      if (!job) return;
       setInstruction("");
       dismiss();
     } catch (error) {
@@ -138,12 +146,13 @@ export function SelectionBar({ editor, chapterId, sync, picks }: { editor: Edito
         <>
           <div className="row">
             {SELECTION_ACTIONS.map((action) => (
-              <Button key={action} busy={busy === action} disabled={!!busy} onClick={() => void run(action)}>{ACTION_LABELS[action]}</Button>
+              <Button key={action} busy={busy === action} disabled={!!busy || !ready} onClick={() => void run(action)}>{ACTION_LABELS[action]}</Button>
             ))}
             <SharedPicker />
           </div>
           <input
             aria-label="这一次的要求"
+            readOnly={!!busy}
             placeholder="有具体要求就写在这里，不写也可以"
             maxLength={500}
             value={instruction}
@@ -181,15 +190,23 @@ function SharedPicker() {
 
 const LENGTHS = [300, 600, 1000, 1500, 2500];
 
-/** 续写：从光标处接着写 */
-export function ContinueButton({ editor, chapterId, sync, picks, open, setOpen }: {
-  editor: Editor; chapterId: string; sync: ChapterSync; picks: Picks; open: boolean; setOpen: (open: boolean) => void;
-}) {
+/** 预览与提交共用一份续写要求，只有字数跨章保存。 */
+export function useContinuation() {
   const [words, setWords] = useStored("continue:words", 600);
   const [instruction, setInstruction] = useState("");
+  return { words, setWords, instruction, setInstruction };
+}
+export type Continuation = ReturnType<typeof useContinuation>;
+
+/** 续写：从光标处接着写 */
+export function ContinueButton({ editor, chapterId, sync, picks, open, setOpen, continuation }: {
+  editor: Editor; chapterId: string; sync: ChapterSync; picks: Picks; open: boolean; setOpen: (open: boolean) => void; continuation: Continuation;
+}) {
+  const { words, setWords, instruction, setInstruction } = continuation;
+  const flush = useFlushMaterials();
   const [busy, setBusy] = useState(false);
   const root = useRef<HTMLDivElement>(null);
-  const { model, ready } = useActionModel("continue");
+  const { model, params, ready } = useActionModel("continue");
   useEffect(() => {
     if (!open) return;
     root.current?.querySelector<HTMLElement>("input, a")?.focus();
@@ -204,7 +221,8 @@ export function ContinueButton({ editor, chapterId, sync, picks, open, setOpen }
     e.preventDefault();
     setBusy(true);
     try {
-      const job = await generateHere(editor, chapterId, sync, { action: "continue", words, instruction: instruction.trim() || undefined, ...picks });
+      const job = await generateHere(editor, chapterId, sync, flush, { action: "continue", modelId: model?.id, params, words, instruction: instruction.trim() || undefined, ...picks });
+      if (!job) return;
       setInstruction("");
       setOpen(false);
       editor.view.focus();
@@ -238,7 +256,7 @@ export function ContinueButton({ editor, chapterId, sync, picks, open, setOpen }
                   {LENGTHS.map((n) => <option key={n} value={n}>约 {n} 字</option>)}
                 </select>
                 <ModelPicker action="continue" />
-                <Button type="submit" kind="primary" busy={busy}>开始续写</Button>
+                <Button type="submit" kind="primary" disabled={!ready} busy={busy}>开始续写</Button>
               </div>
             </>
           )}

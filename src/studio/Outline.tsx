@@ -2,6 +2,7 @@ import { type DragEvent, useState } from "react";
 import { useNavigate } from "react-router";
 import type { ChapterMeta, NovelDetail, Volume } from "../../shared/types";
 import { api, errorText } from "../api";
+import { discardBookFields } from "../autosave";
 import { useNovelJobs } from "../ai/data";
 import { queryClient, refreshNovel } from "../data";
 import { Button, formatWords, IconButton, Menu, toast } from "../ui";
@@ -95,6 +96,7 @@ export function Outline({ detail, chapterId }: { detail: NovelDetail; chapterId:
     if (!confirm(`删除《${chapter.title}》？正文和它的历史版本会一起删掉，无法恢复。`)) return;
     void run(async () => {
       await api("DELETE", `/chapters/${chapter.id}`);
+      discardBookFields(novelId, { chapterId: chapter.id });
       if (chapter.id === chapterId) void navigate(`/studio/${novelId}`, { replace: true });
     });
   };
@@ -147,7 +149,10 @@ export function Outline({ detail, chapterId }: { detail: NovelDetail; chapterId:
                   { label: "重命名", onSelect: () => setEditing(volume.id) },
                   { label: "上移", onSelect: () => moveVolume(vi, -1), disabled: vi === 0 },
                   { label: "下移", onSelect: () => moveVolume(vi, 1), disabled: vi === detail.volumes.length - 1 },
-                  { label: "删除这一卷", danger: true, disabled: ids.length > 0 || detail.volumes.length === 1, onSelect: () => void run(() => api("DELETE", `/volumes/${volume.id}`)) },
+                  { label: "删除这一卷", danger: true, disabled: ids.length > 0 || detail.volumes.length === 1, onSelect: () => void run(async () => {
+                    await api("DELETE", `/volumes/${volume.id}`);
+                    discardBookFields(novelId, { volumeId: volume.id });
+                  }) },
                 ]}
               />
             </header>

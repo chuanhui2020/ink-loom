@@ -7,6 +7,7 @@ import { CONSTRAINTS } from "../../shared/templates";
 import { type ConstraintKey, type Novel, type NovelSettings, type SnapshotMeta, type SnapshotReason, WORDS_MAX, WORDS_MIN } from "../../shared/types";
 import { api, errorText } from "../api";
 import { queryClient, refreshNovel } from "../data";
+import { discardBookFields } from "../autosave";
 import { docToProse, proseToJson } from "../editor/doc";
 import type { ChapterSync } from "../editor/sync";
 import { ImportDialog } from "../pages/ImportDialog";
@@ -157,7 +158,6 @@ function WritingForm({ novel, onSaved, onCancel }: FormProps) {
     try {
       await api("PATCH", `/novels/${novel.id}`, { settings });
       await refreshNovel(novel.id);
-      void queryClient.invalidateQueries({ queryKey: ["context"] });
       onSaved();
     } catch (err) {
       setError(errorText(err));
@@ -227,6 +227,7 @@ function InfoForm({ novel, onSaved, onCancel }: FormProps) {
     if (prompt(`删除后所有章节、设定和历史版本都无法恢复。\n要继续，请输入作品名：${novel.title}`)?.trim() !== novel.title) return;
     try {
       await api("DELETE", `/novels/${novel.id}`);
+      discardBookFields(novel.id);
       void queryClient.invalidateQueries({ queryKey: ["novels"] });
       void navigate("/studio", { replace: true });
     } catch (err) {

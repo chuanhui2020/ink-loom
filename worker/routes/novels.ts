@@ -8,7 +8,9 @@ import {
   type NovelSettings, type Volume, WORDS_MAX, WORDS_MIN,
 } from "../../shared/types";
 import { ApiError, type AppEnv, type Db, getDb, newId, notFound, readBody } from "../lib";
+import { sameChapterSummaries } from "../jobs/summary";
 import { chapterBodies, chapters, novels, volumes } from "../schema";
+import { materialPatch } from "./materials";
 
 const Title = z.string().trim().min(1, "标题不能为空").max(100, "标题太长");
 
@@ -41,7 +43,11 @@ export const fullSettings = (stored: Partial<NovelSettings>): NovelSettings => (
 const volumeColumns = {
   id: volumes.id, title: volumes.title, position: volumes.position, outline: volumes.outline,
   summary: volumes.summary, summaryEdited: volumes.summaryEdited, summaryAt: volumes.summaryAt,
+  orderVersion: volumes.orderVersion,
+  summaryOrderChanged: sql<boolean>`${volumes.summary} <> '' and ${volumes.orderVersion} <> ${volumes.summaryOrderVersion}`.mapWith(Boolean),
 } satisfies Record<keyof Volume, unknown>;
+
+export const nextOrderVersion = sql`${volumes.orderVersion} + 1`;
 
 /** 作者交来一份摘要时要改的列。内容没变表示作者看过、觉得仍然适用，不算改过 */
 export function summaryPatch(next: string | undefined, current: { summary: string; summaryEdited: boolean }) {
@@ -200,20 +206,30 @@ export const novelRoutes = new Hono<AppEnv>()
     const novel = await ownNovel(db, c.req.param("id"), c.var.user.id);
     const [vols, chaps] = await db.batch([
       db.select({ id: volumes.id }).from(volumes).where(eq(volumes.novelId, novel.id)),
-      db.select({ id: chapters.id }).from(chapters).where(eq(chapters.novelId, novel.id)),
+      db.select({ id: chapters.id, volumeId: chapters.volumeId }).from(chapters)
+        .where(eq(chapters.novelId, novel.id)).orderBy(asc(chapters.position)),
     ]);
     // 必须恰好覆盖现有的卷和章，否则说明页面上的目录已经过时
-    const same = (sent: string[], have: { id: string }[]) =>
-      sent.length === have.length && new Set(sent).size === sent.length && have.every((x) => sent.includes(x.id));
+    const same = (sent: string[], have: { id: string }[]) => {
+      const ids = new Set(sent);
+      return sent.length === have.length && ids.size === sent.length && have.every((x) => ids.has(x.id));
+    };
     if (!same(order.map((v) => v.id), vols) || !same(order.flatMap((v) => v.chapters), chaps)) {
       throw new ApiError(409, "stale_order", "目录已经在别处改动，请刷新后再排序");
     }
-    const updates = order.flatMap((volume, vi) => [
-      db.update(volumes).set({ position: vi }).where(eq(volumes.id, volume.id)),
-      ...volume.chapters.map((id, ci) =>
-        db.update(chapters).set({ volumeId: volume.id, position: ci }).where(eq(chapters.id, id)),
-      ),
-    ]);
+    // 只比较卷内的先后。整卷移动或补齐删除留下的序号空缺，都不影响卷摘要。
+    const before = new Map(vols.map((v) => [v.id, [] as string[]]));
+    for (const ch of chaps) before.get(ch.volumeId)!.push(ch.id);
+    const updates = order.flatMap((volume, vi) => {
+      const ids = before.get(volume.id)!;
+      const changed = ids.length !== volume.chapters.length || ids.some((id, i) => id !== volume.chapters[i]);
+      return [
+        db.update(volumes).set({ position: vi, orderVersion: changed ? nextOrderVersion : undefined }).where(eq(volumes.id, volume.id)),
+        ...volume.chapters.map((id, ci) =>
+          db.update(chapters).set({ volumeId: volume.id, position: ci }).where(eq(chapters.id, id)),
+        ),
+      ];
+    });
     await db.batch(updates as [(typeof updates)[number], ...typeof updates]);
     return c.body(null, 204);
   })
@@ -258,15 +274,43 @@ export const novelRoutes = new Hono<AppEnv>()
     return c.json({ id: volume.id }, 201);
   })
   .patch("/volumes/:id", async (c) => {
-    const patch = await readBody(
+    const { base, ...input } = await readBody(
       c,
-      z.object({ title: Title.optional(), outline: z.string().max(20000).optional(), summary: z.string().max(10000).optional() }),
+      z.object({
+        title: Title.optional(), outline: z.string().max(20000).optional(), summary: z.string().max(10000).optional(),
+        base: z.object({ outline: z.string().max(20000).optional(), summary: z.string().max(10000).optional() }).optional(),
+      }),
     );
     const db = getDb(c.env);
-    const volume = await ownVolume(db, c.req.param("id"), c.var.user.id);
+    const load = () => ownVolume(db, c.req.param("id"), c.var.user.id);
+    const volume = await load();
+    const patch = materialPatch(input, base, volume);
+    if (!Object.keys(patch).length) return c.body(null, 204);
     const summary = summaryPatch(patch.summary, volume);
-    const values = { ...patch, ...(summary && { summaryEdited: summary.summaryEdited, summaryAt: summary.empty ? null : Date.now() }) };
-    if (Object.keys(values).length) await db.update(volumes).set(values).where(eq(volumes.id, volume.id));
+    const values = { ...patch, ...(summary && {
+      summaryEdited: summary.summaryEdited, summaryAt: summary.empty ? null : Date.now(), summaryOrderVersion: volume.orderVersion,
+    }) };
+    const saved = await db.update(volumes).set(values).where(and(
+      eq(volumes.id, volume.id),
+      base?.summary !== undefined && patch.summary !== undefined ? eq(volumes.summary, volume.summary) : undefined,
+      base?.outline !== undefined && patch.outline !== undefined ? eq(volumes.outline, volume.outline) : undefined,
+    ));
+    if (!saved.meta.changes && Object.keys(materialPatch(input, base, await load())).length) {
+      throw new ApiError(409, "material_retry", "本卷刚有更新，请重试保存");
+    }
+    return c.body(null, 204);
+  })
+  .post("/volumes/:id/confirm-summary", async (c) => {
+    const input = await readBody(c, z.object({
+      summary: z.string().min(1).max(10000), orderVersion: z.number().int().nonnegative(), lastSummaryAt: z.number().int().nullable(),
+    }));
+    const db = getDb(c.env);
+    const volume = await ownVolume(db, c.req.param("id"), c.var.user.id);
+    // 只确认作者刚核对过的版本，不能把其他窗口的重排或新摘要一起标为已读。
+    const saved = await db.update(volumes).set({ summaryOrderVersion: input.orderVersion, summaryAt: Date.now() })
+      .where(and(eq(volumes.id, volume.id), eq(volumes.summary, input.summary), eq(volumes.orderVersion, input.orderVersion),
+        sameChapterSummaries(volume.id, input.lastSummaryAt)));
+    if (!saved.meta.changes) throw new ApiError(409, "summary_changed", "目录或摘要在别处改过了，请核对后再确认");
     return c.body(null, 204);
   })
   .delete("/volumes/:id", async (c) => {
@@ -288,7 +332,10 @@ export const novelRoutes = new Hono<AppEnv>()
       .from(chapters)
       .where(eq(chapters.volumeId, volume.id));
     const rows = newChapterRows({ novelId: volume.novelId, volumeId: volume.id, title, position: last!.max + 1 });
-    await db.batch([db.insert(chapters).values(rows.chapter), db.insert(chapterBodies).values(rows.body)]);
+    await db.batch([
+      db.insert(chapters).values(rows.chapter), db.insert(chapterBodies).values(rows.body),
+      db.update(volumes).set({ orderVersion: nextOrderVersion }).where(eq(volumes.id, volume.id)),
+    ]);
     return c.json({ id: rows.chapter.id }, 201);
   })
   .post("/volumes/:id/chapters/batch", async (c) => {
@@ -301,7 +348,7 @@ export const novelRoutes = new Hono<AppEnv>()
       .where(eq(chapters.volumeId, volume.id));
     const rows = input.chapters.map((x, i) => newChapterRows({ novelId: volume.novelId, volumeId: volume.id, ...x, position: last!.max + 1 + i }));
     const statements = rows.flatMap((r) => [db.insert(chapters).values(r.chapter), db.insert(chapterBodies).values(r.body)]);
-    await db.batch(statements as [(typeof statements)[number], ...typeof statements]);
+    await db.batch([db.update(volumes).set({ orderVersion: nextOrderVersion }).where(eq(volumes.id, volume.id)), ...statements]);
     return c.json({ count: rows.length }, 201);
   });
 

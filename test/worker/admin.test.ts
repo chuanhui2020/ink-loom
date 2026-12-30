@@ -53,7 +53,7 @@ describe("管理员", () => {
     const admin = await Author.create("admin");
     for (const [method, path, body] of [
       ["GET", "/novels"], ["POST", "/novels", { title: "管理员的书" }], ["GET", `/novels/${id}`], ["GET", `/chapters/${chapterId}`], ["PUT", `/chapters/${chapterId}/body`, { body: "改", baseVersion: 1 }],
-      ["GET", `/novels/${id}/bible`], ["GET", "/models"], ["GET", "/action-defaults"], ["GET", "/author-settings"], ["GET", "/usage"], ["POST", `/chapters/${chapterId}/generate`, {}],
+      ["GET", `/novels/${id}/bible`], ["GET", `/novels/${id}/context-usage`], ["GET", "/models"], ["GET", "/action-defaults"], ["GET", "/author-settings"], ["GET", "/usage"], ["POST", `/chapters/${chapterId}/generate`, {}],
     ] as const) {
       const res = await admin.raw(method, path, body);
       expect(res.status, `${method} ${path}`).toBe(403);
@@ -90,7 +90,7 @@ describe("管理员", () => {
 
     await boss.call("PATCH", "/admin/limits", { maxConcurrentJobs: 1 });
     const settings = await author.call("PATCH", "/author-settings", { maxConcurrentJobs: 10, dailyCostLimitMicros: 900_000_000, contextBudget: 8000 });
-    expect(settings).toEqual({ contextBudget: 8000, templates: {} });
+    expect(settings).toEqual({ contextBudget: 8000, recentChapters: 3, templates: {} });
     expect(await author.call("GET", "/usage")).toMatchObject({ limits: { dailyCostLimitMicros: 5_000_000, maxConcurrentJobs: 1 } });
     const first = await generate({ action: "chapter", modelId });
     const second = await again();

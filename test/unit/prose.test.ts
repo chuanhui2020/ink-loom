@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Block, cleanModelProse, countWords, parseProse, proseToHtml, proseToPlain, serializeProse } from "../../shared/prose";
+import { type Block, cleanModelProse, countWords, parseProse, plainLineAt, proseToHtml, proseToPlain, serializeProse } from "../../shared/prose";
 
 const p = (...runs: (string | [string, "b" | "i" | "bi"])[]): Block => ({
   type: "p",
@@ -12,6 +12,16 @@ const p = (...runs: (string | [string, "b" | "i" | "bi"])[]): Block => ({
 const roundTrip = (blocks: Block[]) => parseProse(serializeProse(blocks));
 
 describe("正文格式往返", () => {
+  it.each([
+    ["甲**乙**丙", "甲乙丙", [0, 1, 1, 1, 2, 2, 2, 3]],
+    ["甲\\*乙", "甲*乙", [0, 1, 1, 2, 3]],
+    ["**甲**乙*", "甲乙*", [0, 0, 0, 1, 1, 1, 2, 3]],
+    ["---", "", [0, 0, 0, 0]],
+  ] as const)("段内每处截点对应的可见文字位置 %s", (line, text, offsets) => {
+    expect(proseToPlain(line)).toBe(text);
+    for (const [at, boundary] of offsets.entries()) expect(plainLineAt(line, at)).toEqual({ text, boundary });
+  });
+
   it.each<[string, Block[]]>([
     ["普通段落", [p("雨停了。"), p("他没有回头。")]],
     ["分隔线", [p("前"), { type: "hr" }, p("后")]],

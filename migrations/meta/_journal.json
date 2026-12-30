@@ -36,6 +36,27 @@
       "when": 1798515248954,
       "tag": "0004_summary_edits",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798548041898,
+      "tag": "0005_chapter_story",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798603188054,
+      "tag": "0006_volume_order",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798603403801,
+      "tag": "0007_summary_result",
+      "breakpoints": true
     }
   ]
 }

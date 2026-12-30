@@ -7,9 +7,12 @@ import { api, errorText } from "../api";
 import { docToProse } from "../editor/doc";
 import type { ChapterSync } from "../editor/sync";
 import { Button, formatCost, Menu, toast } from "../ui";
+import { ManifestDialog } from "./Manifest";
+import { useFlushMaterials } from "./brief";
 import { Compare } from "./Compare";
 import { addPending, askModel, settleJob, useModels, usePending } from "./data";
-import { feedOf, refreshJobs, useFeed } from "./feed";
+import { refreshJobs, useFeed } from "./feed";
+import type { Picks } from "./picks";
 import { hostOf, insertProse, isEmptyDoc, moveSpots, spotsOf } from "./placement";
 
 /** 正在请求接口、还没拿到任务编号时先占住的位置 */
@@ -17,8 +20,10 @@ export const holdId = () => `hold:${crypto.randomUUID()}`;
 
 export type DraftGroup = { id: string; jobs: Job[] };
 
+type DraftProps = { editor: Editor; chapterId: string; sync: ChapterSync; picks: Picks };
+
 /** 稿子里所有没处理的 AI 稿。每组候选占一个位置，内容画在编辑器留出的空位里 */
-export function DraftLayer({ editor, chapterId, sync }: { editor: Editor; chapterId: string; sync: ChapterSync }) {
+export function DraftLayer({ editor, chapterId, sync, picks }: DraftProps) {
   const pending = usePending(chapterId);
   const groups = useMemo(() => {
     const map = new Map<string, Job[]>();
@@ -38,7 +43,7 @@ export function DraftLayer({ editor, chapterId, sync }: { editor: Editor; chapte
 
   return groups
     .filter((g) => placed.includes(g.id))
-    .map((group) => createPortal(<DraftBlock editor={editor} group={group} chapterId={chapterId} sync={sync} />, hostOf(editor, group.id), group.id));
+    .map((group) => createPortal(<DraftBlock editor={editor} group={group} chapterId={chapterId} sync={sync} picks={picks} />, hostOf(editor, group.id), group.id));
 }
 
 /** 编辑器里的位置信息。只在这个待定稿的位置真的变了时才重画 */
@@ -87,8 +92,9 @@ export function useTicking(on: boolean) {
 }
 export const seconds = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.round(ms / 1000))} 秒` : `${Math.floor(ms / 60_000)} 分 ${Math.round((ms % 60_000) / 1000)} 秒`);
 
-function DraftBlock({ editor, group, chapterId, sync }: { editor: Editor; group: DraftGroup; chapterId: string; sync: ChapterSync }) {
+function DraftBlock({ editor, group, chapterId, sync, picks }: DraftProps & { group: DraftGroup }) {
   const { jobs } = group;
+  const flush = useFlushMaterials();
   const [picked, setPicked] = useState<string | null>(null);
   // 新来的候选自动切过去
   const [count, setCount] = useState(jobs.length);
@@ -103,6 +109,7 @@ function DraftBlock({ editor, group, chapterId, sync }: { editor: Editor; group:
   const spot = useSpot(editor, group.id);
   const { models } = useModels();
   const [busy, setBusy] = useState(false);
+  const [manifestId, setManifestId] = useState<string | null>(null);
   const [comparing, setComparing] = useState(false);
   /** 只采用到第几段（不含），空表示全部 */
   const [until, setUntil] = useState<number | null>(null);
@@ -162,10 +169,10 @@ function DraftBlock({ editor, group, chapterId, sync }: { editor: Editor; group:
     });
   const again = (mode: "regenerate" | "resume", modelId?: string) =>
     act(async () => {
-      const next = await askModel(`/jobs/${job.id}/again`, { mode, ...(modelId ? { modelId } : {}) });
+      if (!(await flush())) return;
+      const next = await askModel(`/jobs/${job.id}/again`, { mode, ...picks, ...(modelId ? { modelId } : {}) });
       if (mode === "resume") refreshJobs();
       addPending(chapterId, next);
-      feedOf(next.id);
     });
   const stop = () => act(() => api("POST", `/jobs/${job.id}/cancel`));
 
@@ -194,6 +201,7 @@ function DraftBlock({ editor, group, chapterId, sync }: { editor: Editor; group:
         ) : (
           <span>{job.modelLabel}</span>
         )}
+        <button type="button" className="link" onClick={() => setManifestId(job.id)}>当时带了什么</button>
         <span className="spacer" />
         <span className="numbers" role="status">
           {!live && status !== "done" && <b>{STATUS[status]}</b>}
@@ -257,6 +265,7 @@ function DraftBlock({ editor, group, chapterId, sync }: { editor: Editor; group:
           </>
         )}
       </footer>
+      {manifestId && <ManifestDialog id={manifestId} onClose={() => setManifestId(null)} />}
       {comparing && (
         <Compare
           jobs={jobs.filter((j) => j.status !== "running" && j.text)}

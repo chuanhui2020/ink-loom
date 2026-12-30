@@ -60,6 +60,10 @@ export const DEFAULT_SETTINGS: NovelSettings = {
 export const WORDS_MIN = 500;
 export const WORDS_MAX = 10000;
 export const EXTRA_MAX = 500;
+export const POINT_MAX = 500;
+export const POINTS_MAX = 30;
+export const CAST_MAX = 50;
+export const PICK_LIMITS = { pins: 200, excludes: 500 } as const;
 
 export type NovelListItem = {
   id: string;
@@ -93,6 +97,9 @@ export type Volume = {
   summaryEdited: boolean;
   /** 摘要是根据什么时候的章摘要写的。比它晚的章摘要，卷摘要里没有 */
   summaryAt: number | null;
+  /** 本卷目录变过或有章摘要被移除，旧摘要需要作者确认或重写才可用于后文 */
+  summaryOrderChanged: boolean;
+  orderVersion: number;
 };
 
 export type ChapterMeta = {
@@ -116,6 +123,14 @@ export type ChapterMeta = {
   updatedAt: number;
 };
 
+/** 清空正文后保留旧自动摘要供核对。作者手写的、确认过的和没有版本记录的旧摘要仍然可用。 */
+export const pausedSummary = (c: Pick<ChapterMeta, "wordCount" | "version" | "summary" | "summaryVersion" | "summaryEdited">) =>
+  c.wordCount === 0 && !!c.summary.trim() && !c.summaryEdited && c.summaryVersion !== null && c.summaryVersion < c.version;
+
+/** 和数据库 max(summary_at) 保持一致，没有写过摘要的章节不参与。 */
+export const lastSummaryAt = (rows: Pick<ChapterMeta, "summaryAt">[]) =>
+  rows.reduce<number | null>((last, c) => c.summaryAt !== null && (last === null || c.summaryAt > last) ? c.summaryAt : last, null);
+
 export type NovelDetail = { novel: Novel; volumes: Volume[]; chapters: ChapterMeta[] };
 export type ChapterDetail = { chapter: ChapterMeta; brief: ChapterBrief; draft: string };
 
@@ -133,6 +148,33 @@ export type BibleEntry = {
   updatedAt: number;
 };
 
+/** 每章只记本章的变化。删除也保留标记，防止再次写摘要时把它加回来。 */
+export type StoryChange = {
+  id: string;
+  kind: "character" | "plant" | "resolve";
+  /** 人物设定编号、伏笔最初的描述（用来认出重写时的同一条）、或被收掉的伏笔编号 */
+  ref: string;
+  text: string;
+  edited: boolean;
+  removed?: boolean;
+  /** 自动提取或上次核对时的正文版本。手写记录不随正文过期。 */
+  sourceVersion?: number;
+};
+export const staleChange = (change: StoryChange, version: number) =>
+  !change.edited && change.sourceVersion !== undefined && change.sourceVersion !== version;
+export type StoryThread = { id: string; chapterId: string; chapterTitle: string; revision: number; text: string };
+export type ChapterStory = {
+  revision: number;
+  version: number;
+  /** 全书仍有旧稿自动记录待核对的章节 */
+  outdated: { id: string; title: string }[];
+  changes: StoryChange[];
+  /** 截至全书末尾还未收的伏笔 */
+  open: StoryThread[];
+  /** 本章之前已埋下且尚未收掉的伏笔 */
+  before: StoryThread[];
+};
+
 // ---------- 模型 ----------
 
 export type Protocol = "anthropic" | "openai";
@@ -147,6 +189,8 @@ export type Effort = (typeof EFFORTS)[number];
 
 export type ModelCaps = {
   contextWindow: number;
+  /** 除总窗口外，有些模型还单独限制输入 */
+  maxInput?: number;
   maxOutput: number;
   /** none 不思考；optional 可以关；always 一直开着 */
   thinking: "none" | "optional" | "always";
@@ -201,6 +245,9 @@ export type ActionDefault = { action: Action; modelId: string; params: ModelPara
 // ---------- 生成任务 ----------
 
 export type JobStatus = "running" | "done" | "interrupted" | "failed" | "refused" | "cancelled";
+/** 摘要任务完成后实际写入的结果。旧任务没有这项。 */
+export type SummaryResult = "saved" | "withChanges" | "noChanges" | "budget" | "invalid" | "storyChanged" | "skipped";
+export const SUMMARY_WARNINGS: SummaryResult[] = ["budget", "invalid", "storyChanged", "skipped"];
 /** 待定稿的去向。auto 表示辅助动作，不需要作者处理 */
 export type Disposition = "pending" | "accepted" | "discarded" | "auto";
 
@@ -216,6 +263,15 @@ export type JobAnchor = {
 };
 
 export type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number };
+
+export type JobUsage = Usage & {
+  /** 按完整请求估算，取各轮合计与实际用量比较 */
+  calls?: number;
+  estimatedInput?: number;
+  inputEstimated?: boolean;
+  /** 仅多轮任务保留各次调用的数字。input 只有厂商返回用量时才有，含缓存。 */
+  rounds?: { estimatedInput: number; input?: number; history?: number }[];
+};
 
 export type Job = {
   id: string;
@@ -233,13 +289,23 @@ export type Job = {
   text?: string;
   wordCount: number;
   targetWords: number | null;
-  usage: Usage;
+  usage: JobUsage;
   usageEstimated: boolean;
+  summaryResult?: SummaryResult | null;
   /** 百万分之一美元 */
   costMicros: number;
   error: string | null;
   createdAt: number;
   finishedAt: number | null;
+};
+
+/** 目录标记和任务托盘只需这些字段，轮询时不带定位选区和稿件。 */
+export type TrayJob = Pick<Job, "id" | "chapterId" | "chapterTitle" | "groupId" | "action" | "modelLabel" | "status"
+  | "disposition" | "wordCount" | "costMicros" | "createdAt" | "summaryResult">;
+
+export type ManifestPage = {
+  items: (Pick<Job, "id" | "action" | "modelLabel" | "status" | "createdAt" | "summaryResult"> & { title: string })[];
+  next?: string;
 };
 
 /** 订阅接口推送的事件 */
@@ -266,6 +332,8 @@ export type GenerateInput = {
   anchor?: JobAnchor;
   /** 写摘要时：作者改过的就不动 */
   keepEdited?: boolean;
+  /** 写摘要前核对作者实际看到的原文，空串也要核对。 */
+  expectedSummary?: string;
   /** 上下文里手动钉住和排除的条目 */
   pins?: string[];
   excludes?: string[];
@@ -273,7 +341,7 @@ export type GenerateInput = {
 
 export type JobPhase = "connecting" | "thinking" | "writing" | "retrying";
 
-export type ContextItemKind = "template" | "bible" | "outline" | "summary" | "previous" | "brief" | "written";
+export type ContextItemKind = "template" | "bible" | "character" | "threads" | "passage" | "outline" | "summary" | "previous" | "brief" | "written";
 export type ContextItem = {
   /** 稳定的标识，用于钉住和排除 */
   key: string;
@@ -283,13 +351,58 @@ export type ContextItem = {
   tokens: number;
   /** 能否被作者排除 */
   optional: boolean;
+  /** 预算不足时只截取了上一章结尾 */
+  partial?: boolean;
+  /** 精简预览中长章的 text 只含标题。展开时按同一正文版本取内容。 */
+  deferred?: { chapterId: string; version: number };
+  /** 在设定里对全书钉住，仍可在本章排除 */
+  pinnedInBible?: boolean;
   included: boolean;
   /** 没带上的原因 */
-  reason?: "excluded" | "budget" | "unmatched";
+  reason?: "excluded" | "budget" | "unmatched" | "replaced" | "limit";
   pinned: boolean;
 };
+/** 任务详情只显示当时的标题和大小，不再读取或保存材料全文 */
+export type ManifestItem = Pick<ContextItem, "key" | "kind" | "title" | "tokens" | "included" | "reason" | "pinned">;
+export type JobManifest = Pick<Job, "action" | "modelLabel" | "createdAt" | "status" | "usage" | "usageEstimated" | "summaryResult"> & {
+  manifest: ManifestItem[];
+  /** 只合计带上的清单条目。与实际输入比较时优先使用 usage.estimatedInput。 */
+  estimatedInputTokens: number;
+  /** 检查和展开要点可以从清单复看当时的结果。 */
+  checkResult?: string | null;
+  outlineResult?: string | null;
+};
+export type JobDetail = Job & Pick<JobManifest, "manifest" | "estimatedInputTokens">;
+export type JobResult = Pick<Job, "id" | "status" | "error" | "text" | "summaryResult">;
+/** 本书近期任务的输入量与故事提取统计。只按作者可见的供应商和模型名汇总。 */
+export type ContextUsage = {
+  providerName: string;
+  modelLabel: string;
+  compared: number;
+  estimated: number;
+  actual: number;
+  summaries: number;
+  invalid: number;
+  budget: number;
+  storyChanged: number;
+};
+export type ContextCoverage = {
+  fullChapters: string[];
+  /** 本次实际带上的卷摘要。 */
+  includedVolumes?: string[];
+  missingPins: string[];
+  /** 本章手动钉住，但已不在本次候选材料里的数量。 */
+  inactivePins?: number;
+  partialPin?: string;
+  outdatedStory?: string[];
+};
 export type ContextPreview = {
+  outdatedStory?: string[];
+  recall?: { keywordTokens: number; maxTokens: number; estimatedCostMicros: number };
+  /** 逐段写后续还会发已写内容，按各段目标字数估算合计输入。 */
+  segments?: { calls: number; inputTokens: number };
   items: ContextItem[];
+  /** 清单中本轮的输入，逐段写时为第一段。 */
   inputTokens: number;
   budgetTokens: number;
   estimatedCostMicros: number;
@@ -299,11 +412,13 @@ export type ContextPreview = {
 export type AuthorSettings = {
   /** 每次生成最多带多少 token 的上下文。大窗口模型用它控制花费 */
   contextBudget: number;
+  recentChapters: number;
   /** 高级：按动作改写的提示词模板，空字符串表示用默认的 */
   templates: Partial<Record<ProseAction, string>>;
 };
 export const DEFAULT_AUTHOR_SETTINGS: AuthorSettings = {
   contextBudget: 60_000,
+  recentChapters: 3,
   templates: {},
 };
 

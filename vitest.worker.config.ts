@@ -2,7 +2,7 @@ import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import { fakeModel } from "./test/fake-model.ts";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [
     cloudflareTest(async () => ({
       main: "./worker/index.ts",
@@ -20,5 +20,8 @@ export default defineConfig({
       },
     })),
   ],
-  test: { include: ["test/worker/**/*.test.ts"], setupFiles: ["./test/worker/setup.ts"], testTimeout: 20_000, teardownTimeout: 1000 },
-});
+  test: {
+    include: mode === "recall" ? ["test/worker/recall.bench.ts"] : ["test/worker/**/*.test.ts"],
+    setupFiles: ["./test/worker/setup.ts"], testTimeout: 20_000, teardownTimeout: 1000,
+  },
+}));
