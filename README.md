@@ -158,6 +158,8 @@ docs/        项目计划
 
 设计上的取舍见 [docs/PLAN.md](docs/PLAN.md)，上下文的实现和验收进度见 [docs/CONTEXT-PLAN.md](docs/CONTEXT-PLAN.md)。
 
+后续改进见[待优化清单](docs/OPTIMIZATION-TODO.md)，按优先级列出已复现的问题、功能建议和验收标准。
+
 ## 开发命令
 
 | 命令 | 作用 |
